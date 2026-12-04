@@ -20,6 +20,13 @@ const GIT_POLICY =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; " +
   "connect-src 'self' https:; img-src 'self' https: blob:";
 
+const GONE_WITH_RELEASE =
+  'The git objects of tag v1.3.0 are no longer on Blossom. ' +
+  'Its release is a permanent copy of this version.';
+const GONE_WITHOUT_RELEASE =
+  'The git objects of tag v1.1.0 are no longer on Blossom, ' +
+  'and this tag has no release.';
+
 const VERIFIED = "Saved. Its SHA-256 matches the maintainer's signed release.";
 const MISMATCH =
   'SHA-256 mismatch: no gateway served the file the maintainer signed. Nothing was saved.';
@@ -231,6 +238,79 @@ describe('relay image conformance: /repo releases', () => {
           for (const request of stub.received) {
             expect(request.origin).toBe(relay.readUrl);
           }
+        }
+      } catch (error) {
+        throw new Error(
+          `${String(error)}\nthe browser saw:\n${seen.join('\n')}`
+        );
+      } finally {
+        await context.close();
+      }
+    }
+  );
+
+  conformanceTest(
+    "a tag's tree and commit pages whose objects are gone link to its release, or say it has none",
+    async () => {
+      const { commits, unreleased } = fixture;
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const seen: string[] = [];
+      try {
+        const page = await context.newPage();
+        page.on('pageerror', (e) => seen.push(`page error: ${e.message}`));
+        const notice = page.locator('#git [data-objects-gone]');
+        const before = [named.received.length, operator.received.length];
+
+        // v1.3.0 has a release: both pages say so and link to it.
+        for (const path of [
+          `${fixture.repoPath}/tree/v1.3.0`,
+          `${fixture.repoPath}/commit/${commits.latest}`,
+        ]) {
+          await page.goto(`${relay.readUrl}${path}`);
+          await notice.waitFor();
+          expect(await notice.locator('.text').textContent(), path).toBe(
+            GONE_WITH_RELEASE
+          );
+          const link = notice.locator('a');
+          expect(await link.textContent(), path).toBe('Go to release v1.3.0');
+          expect(await link.getAttribute('href'), path).toBe(
+            `${fixture.releasesPath}#release-v1.3.0`
+          );
+        }
+        // The link lands on that release on the Releases tab.
+        await notice.locator('a').click();
+        await page.locator('section[data-release="v1.3.0"]').waitFor();
+        expect(new URL(page.url()).pathname).toBe(fixture.releasesPath);
+
+        // v1.1.0 has none: the objects are gone and there is no release.
+        for (const path of [
+          `${fixture.repoPath}/tree/${unreleased.tagName}`,
+          `${fixture.repoPath}/commit/${unreleased.commit}`,
+        ]) {
+          await page.goto(`${relay.readUrl}${path}`);
+          await notice.waitFor();
+          expect(await notice.textContent(), path).toBe(GONE_WITHOUT_RELEASE);
+          expect(await notice.locator('a').count(), path).toBe(0);
+        }
+
+        // A branch's page names no tag: it keeps the plain words.
+        await page.goto(`${relay.readUrl}${fixture.repoPath}/tree/main`);
+        await page.getByText('this object is no longer held').waitFor();
+        expect(await notice.count()).toBe(0);
+
+        // Only the browser looked for the objects, and never for a release's
+        // files.
+        const { bundle, sums, movedBundle } = fixture.files;
+        for (const stub of [named, operator]) {
+          expect(new Set(stub.connectedFrom)).toEqual(new Set(['127.0.0.1']));
+        }
+        const asked = [
+          ...named.received.slice(before[0]),
+          ...operator.received.slice(before[1]),
+        ].map((request) => request.path);
+        expect(asked.length).toBeGreaterThan(0);
+        for (const file of [bundle, sums, movedBundle]) {
+          expect(asked).not.toContain(`/${file.tx}`);
         }
       } catch (error) {
         throw new Error(

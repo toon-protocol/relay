@@ -5,7 +5,9 @@
 //! fetches each object over `https`, checks its sha1 and renders the tree or
 //! file into the page. The relay never fetches an object (ADR 0001); a
 //! missing, oversized or mismatched one shows "this object is no longer held"
-//! in its place and the rest of the page still renders.
+//! in its place and the rest of the page still renders. On a git tag's page
+//! that is also the [`notice`] that the tag's objects are no longer on
+//! Blossom, with the link to its release (#386).
 //!
 //! On the Releases tab (#385) it also downloads a release's file when its
 //! button is clicked, checks its sha256 against the one the page carries
@@ -20,6 +22,7 @@ mod dom;
 mod download;
 mod history;
 mod layout;
+mod notice;
 mod object;
 mod saving;
 #[cfg(test)]
@@ -32,7 +35,8 @@ pub use download::{
 pub use history::{
     Body, CommitLink, CommitView, FileView, Files, HISTORY_ENDS, Log, LogRow, PAGE_SIZE,
 };
-pub use layout::{Layout, PageKind};
+pub use layout::{Layout, PageKind, Tag};
+pub use notice::{Notice, ReleaseLink, notice};
 pub use object::{Error, Fetch, MAX_OBJECT, NO_LONGER_HELD, load};
 pub use view::{Content, Document, Head, Listing, Markdown, Readme, Row, build};
 
@@ -59,6 +63,11 @@ pub fn start() {
     };
     wasm_bindgen_futures::spawn_local(async move {
         let content = build(&browser::Browser, &layout).await;
-        dom::render(&document, &root, &content);
+        dom::render(
+            &document,
+            &root,
+            &content,
+            notice(&layout, &content).as_ref(),
+        );
     });
 }

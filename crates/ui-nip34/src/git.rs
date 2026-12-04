@@ -238,14 +238,11 @@ pub(crate) fn tags_shown<'a>(state: &'a Event, ref_name: &str, commit: &str) -> 
     }
     let peeled = |tag: &str| {
         let wanted = format!("refs/tags/{tag}^{{}}");
-        state
-            .tags
-            .iter()
-            .find_map(|entry| match entry.as_slice() {
-                [name, id, ..] if *name == wanted => Some(id.as_str()),
-                [marker, name, id, ..] if marker == "r" && *name == wanted => Some(id.as_str()),
-                _ => None,
-            })
+        state.tags.iter().find_map(|entry| match entry.as_slice() {
+            [name, id, ..] if *name == wanted => Some(id.as_str()),
+            [marker, name, id, ..] if marker == "r" && *name == wanted => Some(id.as_str()),
+            _ => None,
+        })
     };
     let mut names: Vec<&str> = tags()
         .filter(|(name, id)| peeled(name).unwrap_or(id) == commit)

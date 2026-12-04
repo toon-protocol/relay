@@ -451,6 +451,7 @@ mod tests {
                 commit: self.commit.to_string(),
                 path: path.iter().map(|s| (*s).to_owned()).collect(),
                 page: 0,
+                tag: None,
                 objects: self.objects.clone(),
             }
         }
@@ -569,6 +570,57 @@ mod tests {
         // A different file is unaffected.
         let other = build(&repo.table, &repo.layout(PageKind::Blob, &["data.bin"])).await;
         assert_eq!(other, Content::Binary(3));
+    }
+
+    #[tokio::test]
+    async fn a_tags_page_missing_an_object_says_so_and_a_branchs_keeps_its_own_words() {
+        let (mut repo, readme, _) = repo();
+        let tagged = |repo: &Repo, kind, path: &[&str], release: Option<&str>| {
+            let mut layout = repo.layout(kind, path);
+            layout.tag = Some(crate::Tag {
+                name: "v0.9.0".into(),
+                release: release.map(str::to_owned),
+            });
+            layout
+        };
+        // Every object is held: no notice.
+        let layout = tagged(&repo, PageKind::Tree, &[], None);
+        let content = build(&repo.table, &layout).await;
+        assert_eq!(crate::notice(&layout, &content), None);
+
+        repo.table
+            .0
+            .remove(&format!("https://objects.test/{readme}"));
+        // The tag has no release: the objects are gone and there is none.
+        let unreleased = crate::Notice {
+            message: "The git objects of tag v0.9.0 are no longer on Blossom, \
+                      and this tag has no release."
+                .into(),
+            release: None,
+        };
+        for (kind, path) in [(PageKind::Blob, vec!["README"]), (PageKind::Tree, vec![])] {
+            let layout = tagged(&repo, kind, &path, None);
+            let content = build(&repo.table, &layout).await;
+            assert_eq!(
+                crate::notice(&layout, &content).as_ref(),
+                Some(&unreleased),
+                "{kind:?}"
+            );
+        }
+        // A file that is held is still just the file.
+        let layout = tagged(
+            &repo,
+            PageKind::Blob,
+            &["data.bin"],
+            Some("/r#release-v0.9.0"),
+        );
+        let content = build(&repo.table, &layout).await;
+        assert_eq!(crate::notice(&layout, &content), None);
+        // A branch's page names no tag, so it has no release to point at.
+        let layout = repo.layout(PageKind::Blob, &["README"]);
+        let content = build(&repo.table, &layout).await;
+        assert_eq!(content, Content::Unheld);
+        assert_eq!(crate::notice(&layout, &content), None);
     }
 
     #[test]

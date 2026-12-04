@@ -12,7 +12,7 @@ use web_sys::{Blob, BlobPropertyBag, Document, Element, Url};
 
 use crate::object::NO_LONGER_HELD;
 use crate::view::{Document as Doc, Head, Listing, Markdown, Readme};
-use crate::{Body, CommitView, Content, Files, HISTORY_ENDS, Log, LogRow, Row};
+use crate::{Body, CommitView, Content, Files, HISTORY_ENDS, Log, LogRow, Notice, Row};
 
 /// Octicons (MIT, GitHub), 16px.
 mod icon {
@@ -674,9 +674,39 @@ fn commit(document: &Document, view: &CommitView) -> Element {
     section
 }
 
-/// Replaces `root`'s children with `content`.
-pub(crate) fn render(document: &Document, root: &Element, content: &Content) {
+/// The notice that a tag's objects are gone, and the link to its release.
+fn objects_gone(document: &Document, notice: &Notice) -> Element {
+    let callout = styled(document, "div", "callout", None);
+    set(&callout, "data-objects-gone", "");
+    set(&callout, "role", "status");
+    add(
+        &callout,
+        &styled(document, "div", "text", Some(&notice.message)),
+    );
+    if let Some(release) = &notice.release {
+        let link = anchor(document, &release.href, &release.text);
+        link.set_class_name("btn");
+        add(&callout, &link);
+    }
+    callout
+}
+
+/// Replaces `root`'s children with `content`, under `notice` if there is one.
+/// A page with nothing to show but the notice shows the notice alone.
+pub(crate) fn render(
+    document: &Document,
+    root: &Element,
+    content: &Content,
+    notice: Option<&Notice>,
+) {
     root.set_text_content(None);
+    if let Some(notice) = notice {
+        root.set_class_name("stack");
+        add(root, &objects_gone(document, notice));
+        if *content == Content::Unheld {
+            return;
+        }
+    }
     let child = match content {
         Content::Tree(found) => listing(document, found),
         Content::Log(page) => log(document, page),

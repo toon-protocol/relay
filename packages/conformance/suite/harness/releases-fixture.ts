@@ -29,6 +29,11 @@ export interface ReleaseFile {
  * - a release of tidepool signed by Kofi, who is not its maintainer, which
  *   no page shows.
  *
+ * It also writes tidepool's repo state again, now with its git tags: one per
+ * release, and `v1.1.0`, which has no release. Each tagged commit names an
+ * Arweave transaction at `gateways` that no gateway holds, so a tag's tree
+ * and commit pages find its objects gone.
+ *
  * `seed/social.ts` loads these after the social fixture's events, and
  * `ui-repo-releases.test.ts` seeds the same. The keys are fixed and the data
  * is made up: the bundles are not git bundles, only bytes with a known hash.
@@ -40,6 +45,8 @@ export interface ReleasesFixture {
   socialRepoPath: string;
   /** The commit each release names. */
   commits: { latest: string; moved: string; beforeItMoved: string };
+  /** A git tag with no release, and the commit it points at. */
+  unreleased: { tagName: string; commit: string };
   files: {
     /** v1.3.0's bundle and checksum list. */
     bundle: ReleaseFile;
@@ -202,12 +209,34 @@ export function releasesFixture(
     []
   );
 
+  // The repo's state, with its git tags. Nobody holds the tagged commits.
+  const unreleased = { tagName: 'v1.1.0', commit: sha1('tidepool-v1.1.0') };
+  const tagged: [string, string][] = [
+    [unreleased.tagName, unreleased.commit],
+    ['v1.2.0', sha1('tidepool-v1.2.0')],
+    ['v1.2.1', commits.moved],
+    ['v1.3.0', commits.latest],
+  ];
+  sign(keys.maya, 30618, '', [
+    ['d', 'tidepool'],
+    ['HEAD', 'ref: refs/heads/main'],
+    ['refs/heads/main', sha1('tidepool-main')],
+    ...tagged.map(([tagName, commit]) => [`refs/tags/${tagName}`, commit]),
+    ...tagged.map(([tagName, commit]) => [
+      'arweave',
+      commit,
+      txOf(`tidepool:commit:${tagName}`),
+      ...gateways,
+    ]),
+  ]);
+
   const repoPath = `/repo/${npubs.maya}/tidepool`;
   return {
     repoPath,
     releasesPath: `${repoPath}/releases`,
     socialRepoPath: `/social/r/${npubs.maya}/tidepool`,
     commits,
+    unreleased,
     files: { bundle, sums, movedBundle },
     named: { latest, rereleased, oldest, forged },
     events,

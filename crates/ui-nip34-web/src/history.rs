@@ -549,6 +549,7 @@ mod tests {
                 commit: commit.to_string(),
                 path: vec![],
                 page,
+                tag: None,
                 objects: self.objects.clone(),
             }
         }

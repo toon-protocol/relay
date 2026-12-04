@@ -260,6 +260,25 @@ zlib-compressed loose object. A missing, oversized or mismatched object shows
 "this object is no longer held" in its place and the rest of the page still
 renders. The browser's HTTP cache does the caching.
 
+**A tag whose objects are gone.** A page of a git tag also carries the tag's
+name and where its release is. When the browser could not get an object such a
+page shows, the page says "The git objects of tag v1.2.0 are no longer on
+Blossom", and either links to the tag's release on the Releases tab or says
+the tag has no release. A tag's release is the maintainer's release whose
+`version` is the tag's name. The relay cannot know whether the objects are
+still held, so the browser decides; it only links to the release and never
+downloads it. Which page is a tag's:
+
+- a tree, file or commit log page reached by the tag's name, unless a branch
+  has the same name;
+- a page reached by a commit id (every `/commit/<sha>` page is) when a tag in
+  the repo state points at that commit, through the tag's peeled `^{}` entry
+  if the state has one. With several such tags, the one with the newest
+  release is named, else the first by name.
+
+A branch's page, and a commit no tag points at, keep "this object is no longer
+held".
+
 **Releases.** `/repo/<npub>/<d>/releases` is the repository's Releases tab:
 every release its maintainer made of it
 ([`../nips/nip-releases.md`](../nips/nip-releases.md)), newest first by date.

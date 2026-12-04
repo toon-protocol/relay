@@ -14,6 +14,16 @@ pub enum PageKind {
     Commit,
 }
 
+/// The git tag a page shows.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Tag {
+    pub name: String,
+    /// Where the tag's release is on the Releases tab; `None` when it has no
+    /// release.
+    #[serde(default)]
+    pub release: Option<String>,
+}
+
 /// The page's layout.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Layout {
@@ -30,6 +40,10 @@ pub struct Layout {
     /// Which page of the commit log, counting from 0.
     #[serde(default)]
     pub page: usize,
+    /// The git tag the page shows; `None` on a branch's page and on a commit
+    /// no tag points at.
+    #[serde(default)]
+    pub tag: Option<Tag>,
     /// Object id to its candidate URLs, in the order to try them.
     pub objects: BTreeMap<String, Vec<String>>,
 }

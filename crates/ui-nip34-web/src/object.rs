@@ -95,6 +95,7 @@ mod tests {
     use std::io::Write;
 
     use crate::testing::Table;
+    use crate::{Content, Notice, PageKind, ReleaseLink, Tag, build, notice};
 
     use git_objects::hash_object;
 
@@ -102,12 +103,13 @@ mod tests {
 
     fn layout(id: ObjectId, urls: &[&str]) -> Layout {
         Layout {
-            kind: crate::PageKind::Blob,
+            kind: PageKind::Blob,
             base: "/repo/x/y".into(),
             ref_name: "main".into(),
             commit: "0".repeat(40),
             path: vec![],
             page: 0,
+            tag: None,
             objects: BTreeMap::from([(
                 id.to_string(),
                 urls.iter().map(|u| (*u).to_owned()).collect(),
@@ -166,6 +168,38 @@ mod tests {
         ];
         let object = load(&fetch, &layout(id(), &urls), id(), ObjectKind::Blob).await;
         assert_eq!(object.unwrap().blob().unwrap(), BODY);
+
+        // The honest source goes too: every candidate now fails.
+        let fetch = table(&[("https://liar.test/x", b"evil\n".to_vec())]);
+        let gone = load(&fetch, &layout(id(), &urls), id(), ObjectKind::Blob).await;
+        assert_eq!(gone.unwrap_err(), Error::Unheld);
+
+        // On a tag's tree and commit pages that is the notice, with the link
+        // to the tag's release the page carries.
+        for kind in [PageKind::Tree, PageKind::Commit] {
+            let mut page = layout(id(), &urls);
+            page.kind = kind;
+            page.commit = id().to_string();
+            page.tag = Some(Tag {
+                name: "v1.0.0".into(),
+                release: Some("/repo/x/y/releases#release-v1.0.0".into()),
+            });
+            let content = build(&fetch, &page).await;
+            assert_eq!(content, Content::Unheld);
+            assert_eq!(
+                notice(&page, &content),
+                Some(Notice {
+                    message: "The git objects of tag v1.0.0 are no longer on Blossom. \
+                              Its release is a permanent copy of this version."
+                        .into(),
+                    release: Some(ReleaseLink {
+                        href: "/repo/x/y/releases#release-v1.0.0".into(),
+                        text: "Go to release v1.0.0".into(),
+                    }),
+                }),
+                "{kind:?}"
+            );
+        }
     }
 
     #[tokio::test]
