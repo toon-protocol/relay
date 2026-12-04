@@ -15,10 +15,13 @@ import {
   type StubGateway,
 } from './harness/stub-gateway.js';
 
-/** The policy of a page whose files the browser fetches. */
-const GIT_POLICY =
+/**
+ * The policy of the Releases tab: an event page's, plus connections to the
+ * gateways the browser downloads from (ADR 0013).
+ */
+const RELEASES_POLICY =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; " +
-  "connect-src 'self' https:; img-src 'self' https: blob:";
+  "connect-src 'self' https:";
 
 const GONE_WITH_RELEASE =
   'The git objects of tag v1.3.0 are no longer on Blossom. ' +
@@ -30,8 +33,12 @@ const GONE_WITHOUT_RELEASE =
 const VERIFIED = "Saved. Its SHA-256 matches the maintainer's signed release.";
 const MISMATCH =
   'SHA-256 mismatch: no gateway served the file the maintainer signed. Nothing was saved.';
+const NOT_SERVED =
+  'No gateway served this file: each one that answered returned an error. Nothing was saved.';
 
 let relay: RunningRelay;
+/** What the named gateway holds, by transaction id. */
+const held = new Map<string, Buffer>();
 /** The gateway the files' own `arweave` tags name. */
 let named: StubGateway;
 /** The operator's gateway (`TOON_UI_ARWEAVE_GATEWAYS`). */
@@ -46,7 +53,6 @@ beforeAll(async () => {
   // The files name this gateway, so it is up before they are signed. It
   // holds the checksum list and lies about both bundles; the operator's
   // gateway holds only v1.3.0's bundle.
-  const held = new Map<string, Buffer>();
   named = await stubGateway(held);
   fixture = releasesFixture(base, now, [named.url]);
   const { bundle, sums, movedBundle } = fixture.files;
@@ -89,7 +95,9 @@ describe('relay image conformance: /repo releases', () => {
       const { files, commits } = fixture;
       const response = await fetch(`${relay.readUrl}${fixture.releasesPath}`);
       expect(response.status).toBe(200);
-      expect(response.headers.get('content-security-policy')).toBe(GIT_POLICY);
+      expect(response.headers.get('content-security-policy')).toBe(
+        RELEASES_POLICY
+      );
       const text = await response.text();
       // The tab is on the repo's pages, and current here.
       expect(text).toContain(
@@ -231,6 +239,19 @@ describe('relay image conformance: /repo releases', () => {
             .textContent()
         ).toBe(MISMATCH);
         expect(saved).toBe(0);
+
+        // The checksum list, once no gateway has it: each answers 404, which
+        // is not a mismatch and not an unreachable gateway.
+        held.delete(files.sums.tx);
+        await row(files.sums).locator('button[data-download]').click();
+        await row(files.sums)
+          .locator('[data-download-status="not-served"]')
+          .waitFor();
+        expect(
+          await row(files.sums).locator('[data-download-status]').textContent()
+        ).toBe(NOT_SERVED);
+        expect(saved).toBe(0);
+        held.set(files.sums.tx, files.sums.bytes);
 
         // Only the browser asked: every connection came from loopback.
         for (const stub of [named, operator]) {

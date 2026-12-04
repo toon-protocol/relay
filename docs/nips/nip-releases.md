@@ -83,15 +83,18 @@ A regular event, one per file, signed by the maintainer. `content` is empty.
 - `arweave` names the Arweave transaction that holds the file's bytes, then
   at least one gateway the maintainer fetched them from when releasing. A
   gateway is an `https` origin with no trailing slash, such as
-  `https://arweave.net`. The file is at `<gateway>/<txId>`.
+  `https://arweave.net`. The file is at `<gateway>/<txId>`. A reader skips a
+  gateway that is anything but an origin: one with a user name, a path, a
+  query or a fragment.
 - `url` repeats each gateway as a full URL, so a NIP-82 reader that knows
   only `url` can download the file. The first `url` is the one such a reader
   uses.
 - This `arweave` tag is not the `["arweave", <object id>, <txId>]` tag of a
   `30618` event. They are on different kinds and have different layouts.
 - `version`, `commit` and `i` are NIP-82's tags. `name` is new: NIP-82 has no
-  tag for a file name, and an Arweave URL does not carry one. A reader with no
-  `name` shows the mime type.
+  tag for a file name, and an Arweave URL does not carry one. For a file with
+  no `name`, a reader uses `<repo d>-<tag name>.bundle` when it is the bundle
+  and the first 16 hex digits of `x` when it is an asset.
 - Other NIP-82 asset tags (`f`, `variant` and the rest) MAY be present on an
   asset and keep their NIP-82 meaning.
 
@@ -185,7 +188,13 @@ values, never `version`.
 - **A release's files:** `{"kinds": [3063], "ids": [<the e values>]}`.
 
 A reader lists releases newest first by `created_at`, which is the release
-date.
+date. It ignores a `30063` that has no `version`, no `commit`, or a `d` that
+is not `<repo d>@<version>`, so every release it lists has a tag name and a
+commit and no two share a tag name.
+
+A release is a copy of its `commit`. A reader that shows a release beside a
+git tag that now points at another commit SHOULD say which commit was
+released, not present the release as the tag's current version.
 
 A client that fetches or clones a git tag and finds that Blossom no longer has
 its objects (see [Expiry and retention](nip-34-blossom.md#expiry-and-retention))

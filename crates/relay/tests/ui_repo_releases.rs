@@ -145,6 +145,74 @@ async fn the_releases_tab_lists_the_maintainers_releases_newest_first() {
     );
 }
 
+#[tokio::test]
+async fn a_release_the_nip_calls_invalid_is_not_listed() {
+    let running = running().await;
+    let relay = &running.relay;
+    let maintainer = Keys::generate();
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    let commit = "1a".repeat(20);
+    let a = ["a", address.as_str()];
+    let commit_tag = ["commit", commit.as_str()];
+    let malformed: [(&str, &[&[&str]]); 6] = [
+        // No `version`: the tag name is never read out of `d`.
+        ("No version.", &[&["d", "proj@v0.1.0"], &a, &commit_tag]),
+        ("No version, no at.", &[&["d", "proj"], &a, &commit_tag]),
+        (
+            "A blank version.",
+            &[&["d", "proj@"], &a, &["version", ""], &commit_tag],
+        ),
+        // No `commit`.
+        (
+            "No commit.",
+            &[&["d", "proj@v0.2.0"], &a, &["version", "v0.2.0"]],
+        ),
+        // A `d` that is not `<repo d>@<version>`: a second address for a
+        // version, or another version's address.
+        (
+            "Another repo's d.",
+            &[
+                &["d", "fork@v1.0.0"],
+                &a,
+                &["version", "v1.0.0"],
+                &commit_tag,
+            ],
+        ),
+        (
+            "Another version's d.",
+            &[
+                &["d", "proj@v0.3.0"],
+                &a,
+                &["version", "v0.4.0"],
+                &commit_tag,
+            ],
+        ),
+    ];
+    for (at, (notes, tags)) in malformed.iter().enumerate() {
+        store(
+            relay,
+            &event(&maintainer, 30_063, 100 + at as u64, notes, tags),
+        )
+        .await;
+    }
+    store(
+        relay,
+        &release(&maintainer, &address, "v1.0.0", &commit, 50, "Valid.", &[]),
+    )
+    .await;
+
+    let base = format!("/repo/{}/proj", npub(&maintainer));
+    let (status, page) = get(relay, &format!("{base}/releases")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Valid."), "{page}");
+    for (notes, _) in malformed {
+        assert!(!page.contains(notes), "{notes}: {page}");
+    }
+    assert_eq!(page.matches("data-release=").count(), 1, "{page}");
+    assert_eq!(page.matches("id=\"release-").count(), 1, "{page}");
+    assert!(!page.contains("id=\"release-\""), "{page}");
+}
+
 /// A file (kind 3063) as the NIP lays it out: on Arweave as `tx`, fetched
 /// from `gateways`.
 #[allow(clippy::too_many_arguments)]
@@ -352,10 +420,15 @@ async fn a_file_is_offered_from_its_own_gateways_then_the_operators() {
         "482113",
         BUNDLE_TX,
         // The operator's second gateway is also the file's own: once, first.
+        // A gateway is an origin: one with a path, a query or a user name
+        // is not offered.
         &[
             "https://second.test",
             "https://own-gateway.test/",
             "http://insecure.test",
+            "https://arweave.net@evil.test",
+            "https://pathy.test/raw",
+            "https://query.test?x=1",
         ],
         "v1",
     );
@@ -383,10 +456,11 @@ async fn a_file_is_offered_from_its_own_gateways_then_the_operators() {
         )
         .await
         .expect("infallible");
-    // The browser fetches the files, so the page may reach `https` anywhere.
+    // The browser fetches the files, so the page may connect to `https`
+    // anywhere, and that is all it adds to an event page's policy (ADR 0013).
     assert_eq!(
         response.headers()["content-security-policy"],
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https:; img-src 'self' https: blob:"
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https:"
     );
     let bytes = response
         .into_body()
@@ -417,7 +491,16 @@ async fn a_file_is_offered_from_its_own_gateways_then_the_operators() {
         .map(|url| position(&page, &format!("<a href=\"{url}\"")))
         .collect();
     assert!(links.is_sorted(), "{page}");
-    assert!(!page.contains("insecure.test"), "{page}");
+    for refused in ["insecure.test", "evil.test", "pathy.test", "query.test"] {
+        assert!(!page.contains(refused), "{refused}: {page}");
+    }
+    // A link is labelled with the host it goes to.
+    assert!(
+        page.contains(&format!(
+            "<a href=\"https://second.test/{BUNDLE_TX}\" rel=\"nofollow noopener noreferrer\">second.test</a>"
+        )),
+        "{page}"
+    );
     assert!(page.contains("checks its SHA-256"), "{page}");
 }
 
@@ -767,4 +850,68 @@ async fn a_commit_page_names_the_tag_that_points_at_it_and_prefers_a_released_on
             "release": format!("{base}/releases#release-v2.0.0"),
         })
     );
+}
+
+#[tokio::test]
+async fn a_tag_that_moved_after_its_release_says_which_commit_was_released() {
+    let (running, _assets) = running_with_assets().await;
+    let relay = &running.relay;
+    let maintainer = Keys::generate();
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    let (released, moved, tag_object) = ("1a".repeat(20), "2b".repeat(20), "3c".repeat(20));
+    store(
+        relay,
+        &event(
+            &maintainer,
+            30_618,
+            200,
+            "",
+            &[
+                &["d", "proj"],
+                &["refs/heads/main", &moved],
+                // Released at `released`, and since moved.
+                &["refs/tags/v1.0.0", &moved],
+                // An annotated tag: its release names the commit it peels to.
+                &["refs/tags/v2.0.0", &tag_object],
+                &["refs/tags/v2.0.0^{}", &released],
+            ],
+        ),
+    )
+    .await;
+    store(
+        relay,
+        &release(&maintainer, &address, "v1.0.0", &released, 100, "", &[]),
+    )
+    .await;
+    store(
+        relay,
+        &release(&maintainer, &address, "v2.0.0", &released, 110, "", &[]),
+    )
+    .await;
+
+    let base = format!("/repo/{}/proj", npub(&maintainer));
+    // The page shows the commit the tag points at now, which is not the one
+    // its release is a copy of.
+    let stale = serde_json::json!({
+        "name": "v1.0.0",
+        "release": format!("{base}/releases#release-v1.0.0"),
+        "released_commit": released,
+    });
+    for page in [
+        format!("{base}/tree/v1.0.0"),
+        format!("{base}/commit/{moved}"),
+    ] {
+        assert_eq!(layout(relay, &page).await["tag"], stale, "{page}");
+    }
+    // A tag still where it was released has nothing to add.
+    let current = serde_json::json!({
+        "name": "v2.0.0",
+        "release": format!("{base}/releases#release-v2.0.0"),
+    });
+    for page in [
+        format!("{base}/tree/v2.0.0"),
+        format!("{base}/commit/{released}"),
+    ] {
+        assert_eq!(layout(relay, &page).await["tag"], current, "{page}");
+    }
 }

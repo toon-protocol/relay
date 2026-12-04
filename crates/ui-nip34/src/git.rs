@@ -7,8 +7,9 @@
 //! page carries no inline script.
 //!
 //! A page of a git tag also carries where that tag's release is, or that it
-//! has none (#386). The relay cannot know whether the objects are still on
-//! Blossom, so the browser shows the release only when it could not get one.
+//! has none (#386), and which commit was released when the tag has moved
+//! since. The relay cannot know whether the objects are still on Blossom, so
+//! the browser shows the release only when it could not get one.
 
 use std::collections::BTreeMap;
 
@@ -213,27 +214,22 @@ pub(crate) fn resolve<'a>(
     })
 }
 
-/// The git tags a page shows, by name. A page reached by a tag's name shows
-/// that tag; a branch of the same name wins, as it does in [`resolve`]. A
-/// page reached by a commit id (every commit page is) shows each tag that
-/// points at that commit, through the tag's peeled `^{}` entry when the
-/// state has one. A branch's page shows none. A pure function.
-pub(crate) fn tags_shown<'a>(state: &'a Event, ref_name: &str, commit: &str) -> Vec<&'a str> {
+/// The git tags a page shows: each one's name and the commit it points at
+/// now, through the tag's peeled `^{}` entry when the state has one. A page
+/// reached by a tag's name shows that tag; a branch of the same name wins,
+/// as it does in [`resolve`]. A page reached by a commit id (every commit
+/// page is) shows each tag that points at that commit, by name. A branch's
+/// page shows none. A pure function.
+pub(crate) fn tags_shown<'a>(
+    state: &'a Event,
+    ref_name: &str,
+    commit: &str,
+) -> Vec<(&'a str, &'a str)> {
     let held = refs(state);
-    let tags = || {
-        held.iter()
-            .filter_map(|(name, id)| Some((name.strip_prefix("refs/tags/")?, *id)))
-    };
     if held
         .iter()
         .any(|(name, _)| name.strip_prefix("refs/heads/") == Some(ref_name))
     {
-        return Vec::new();
-    }
-    if let Some((name, _)) = tags().find(|(name, _)| *name == ref_name) {
-        return vec![name];
-    }
-    if ref_name != commit {
         return Vec::new();
     }
     let peeled = |tag: &str| {
@@ -244,12 +240,21 @@ pub(crate) fn tags_shown<'a>(state: &'a Event, ref_name: &str, commit: &str) -> 
             _ => None,
         })
     };
-    let mut names: Vec<&str> = tags()
-        .filter(|(name, id)| peeled(name).unwrap_or(id) == commit)
-        .map(|(name, _)| name)
-        .collect();
-    names.sort_unstable();
-    names
+    let tags = || {
+        held.iter().filter_map(|(name, id)| {
+            let name = name.strip_prefix("refs/tags/")?;
+            Some((name, peeled(name).unwrap_or(id)))
+        })
+    };
+    if let Some(tag) = tags().find(|(name, _)| *name == ref_name) {
+        return vec![tag];
+    }
+    if ref_name != commit {
+        return Vec::new();
+    }
+    let mut shown: Vec<(&str, &str)> = tags().filter(|(_, at)| *at == commit).collect();
+    shown.sort_unstable();
+    shown
 }
 
 /// The git tag a page shows and where its release is.
@@ -259,25 +264,42 @@ pub(crate) struct ShownTag {
     /// The release's place on the Releases tab; `None` when the tag has no
     /// release.
     release: Option<String>,
+    /// The commit the release is a copy of, when that is not the commit the
+    /// tag points at now: the tag moved after it was released.
+    released_commit: Option<String>,
 }
 
 impl ShownTag {
-    /// Of the `tags` a page shows, the one with the newest release (`releases`
-    /// is newest first), else the first; `None` when the page shows no tag. A
-    /// release is its tag's when its `version` is the tag's name
-    /// (`docs/nips/nip-releases.md`). A pure function.
-    fn among(tags: &[&str], releases: &[Release], base: &str) -> Option<Self> {
+    /// Of the `tags` a page shows (name and commit), the one with the newest
+    /// release (`releases` is newest first), else the first; `None` when the
+    /// page shows no tag. A release is its tag's when its `version` is the
+    /// tag's name (`docs/nips/nip-releases.md`), and it is a copy of what the
+    /// page shows only when its `commit` is also the tag's: a tag released
+    /// where it still points is preferred, and one that has moved since is
+    /// named with the commit that was released. A pure function.
+    fn among(tags: &[(&str, &str)], releases: &[Release], base: &str) -> Option<Self> {
+        let of = |release: &Release| {
+            tags.iter()
+                .find(|(name, _)| *name == release.version())
+                .map(|(_, at)| release.commit() == Some(*at))
+        };
         let released = releases
             .iter()
-            .find(|release| tags.contains(&release.version()));
+            .find(|release| of(release) == Some(true))
+            .or_else(|| releases.iter().find(|release| of(release).is_some()));
         match released {
             Some(release) => Some(Self {
                 name: release.version().to_owned(),
                 release: Some(release.path(base)),
+                released_commit: release
+                    .commit()
+                    .filter(|_| of(release) == Some(false))
+                    .map(str::to_owned),
             }),
-            None => tags.first().map(|name| Self {
+            None => tags.first().map(|(name, _)| Self {
                 name: (*name).to_owned(),
                 release: None,
+                released_commit: None,
             }),
         }
     }
@@ -597,6 +619,9 @@ pub(crate) fn mount(
     });
     if let Some(tag) = tag {
         layout["tag"] = json!({ "name": tag.name, "release": tag.release });
+        if let Some(commit) = &tag.released_commit {
+            layout["tag"]["released_commit"] = json!(commit);
+        }
     }
     let mut out = format!(
         "<div id=\"git\" data-git=\"{}\"><div class=\"box\"><div class=\"empty\">Loading&hellip;</div></div></div>\

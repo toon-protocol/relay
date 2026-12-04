@@ -68,12 +68,16 @@ pub async fn of_repo(
 }
 
 /// [`of_repo`] over `events`: the maintainer's releases of `repo` among
-/// them, the current one of each git tag, newest first by date as the NIP
-/// orders them (a tie by id). A pure function.
+/// them, newest first by date as the NIP orders them (a tie by id). A pure
+/// function.
+///
+/// Only the current event of each address counts, so a release that was
+/// replaced is never shown again, whatever replaced it. Of those, one the
+/// NIP calls invalid is left out ([`Release::is_of`]), so each release shown
+/// has a tag name and a commit, and no two share a tag name.
 pub fn among(repo: &RepoAddress, events: impl IntoIterator<Item = Event>) -> Vec<Release> {
-    let mut releases = Release::newest_of_each(events.into_iter().filter(|event| {
-        event.pubkey == *repo.owner() && RepoAddress::tagged(event, "a").first() == Some(repo)
-    }));
+    let mut releases = Release::newest_of_each(events);
+    releases.retain(|release| release.is_of(repo));
     releases
         .sort_by(|a, b| (b.event.created_at, a.event.id).cmp(&(a.event.created_at, b.event.id)));
     releases
@@ -122,7 +126,26 @@ impl Release {
         &self.event
     }
 
-    /// The `version` tag, else what follows the `@` in the `d` tag.
+    /// Whether this is a release of `repo` as `docs/nips/nip-releases.md`
+    /// lays one out: signed by the repo's maintainer, naming the repo in
+    /// its `a` tag, with a `version` (the tag name), a `commit`, and the `d`
+    /// `<repo d>@<version>`. The tag name is read from `version` alone,
+    /// never out of `d`.
+    fn is_of(&self, repo: &RepoAddress) -> bool {
+        let Some(version) = first_tag_value(&self.event, "version") else {
+            return false;
+        };
+        self.event.pubkey == *repo.owner()
+            && RepoAddress::tagged(&self.event, "a").first() == Some(repo)
+            && !version.is_empty()
+            && version == version.trim()
+            && self.commit().is_some()
+            && d_tag(&self.event) == format!("{}@{version}", repo.d())
+    }
+
+    /// The `version` tag, else what follows the `@` in the `d` tag, which is
+    /// where NIP-82 puts an app release's version. A release of a repo
+    /// ([`among`]) always has the tag.
     pub fn version(&self) -> &str {
         first_tag_value(&self.event, "version")
             .map(str::trim)
@@ -323,7 +346,7 @@ impl<'a> Download<'a> {
             file,
             name,
             sha256,
-            size: first_tag_value(file, "size").and_then(|size| size.trim().parse().ok()),
+            size: stated_size(file),
             urls: sources(file, gateways),
         }
     }
@@ -351,10 +374,34 @@ fn file_name(name: &str) -> Option<String> {
     (!leaf.is_empty() && leaf != "." && leaf != "..").then(|| leaf.to_owned())
 }
 
+/// `gateway` if it is what the NIP calls a gateway: an `https` origin, which
+/// is a host name and perhaps a port, with no user name, path, query or
+/// fragment. One trailing slash is forgiven and dropped. An address in
+/// brackets is not read. A pure function.
+fn origin(gateway: &str) -> Option<&str> {
+    let gateway = https(gateway)?;
+    let gateway = gateway.strip_suffix('/').unwrap_or(gateway);
+    let authority = gateway.strip_prefix("https://")?;
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let named = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    let numbered = port.is_none_or(|port| {
+        (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit())
+    });
+    (named && numbered).then_some(gateway)
+}
+
 /// Where `file` is, in the order a reader tries (the NIP's "Gateways"):
 /// its Arweave transaction at each gateway its `arweave` tag names, then at
-/// each of the reader's `gateways`. A file with no `arweave` tag (NIP-82's
-/// own) is at its `url`s. Only `https` URLs, each once. A pure function.
+/// each of the reader's `gateways`. A gateway an event names must be an
+/// [`origin`]; the reader's own were checked when the relay started. A file
+/// with no `arweave` tag (NIP-82's own) is at its `url`s. Only `https` URLs,
+/// each once. A pure function.
 fn sources(file: &Event, gateways: &[String]) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     let mut add = |url: String| {
@@ -368,11 +415,10 @@ fn sources(file: &Event, gateways: &[String]) -> Vec<String> {
     });
     match arweave {
         Some((tx, named)) => {
-            let named = named.iter().map(String::as_str);
-            for gateway in named.chain(gateways.iter().map(String::as_str)) {
-                if let Some(gateway) = https(gateway) {
-                    add(format!("{}/{tx}", gateway.trim_end_matches('/')));
-                }
+            let named = named.iter().filter_map(|gateway| origin(gateway));
+            let own = gateways.iter().filter_map(|gateway| https(gateway));
+            for gateway in named.chain(own) {
+                add(format!("{}/{tx}", gateway.trim_end_matches('/')));
             }
         }
         None => {
@@ -430,10 +476,15 @@ fn clone_command(tag_name: &str, bundle: &str) -> String {
     )
 }
 
-/// The host of an `https` URL, as a link to it is labelled.
+/// The host (and port) an `https` URL goes to, as a link to it is labelled:
+/// what follows any user name, so `https://a.example@b.example/` reads
+/// `b.example`. A pure function.
 fn host(url: &str) -> &str {
     let rest = url.strip_prefix("https://").unwrap_or(url);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
 }
 
 /// A release's files on the Releases tab: name and type, size, the whole
@@ -442,15 +493,14 @@ fn host(url: &str) -> &str {
 /// `data-download` is what to fetch and what it must hash to.
 fn downloads_table(rows: &[Download<'_>], checked: bool) -> String {
     if rows.is_empty() {
-        return "<p class=\"muted small\">This release names no file this relay holds.</p>"
-            .to_owned();
+        return NO_FILES.to_owned();
     }
     let mut out = String::from(
         "<div class=\"box table-wrap\"><table class=\"data-table\" data-assets><thead><tr>\
          <th>File</th><th>Size</th><th>SHA-256</th><th>Download</th></tr></thead><tbody>",
     );
     for row in rows {
-        let size = row.size.map(human_size).unwrap_or_else(|| "—".to_owned());
+        let size = size_cell(row.size);
         let hash = match &row.sha256 {
             Some(hash) => format!("<code class=\"mono small hash\">{hash}</code>"),
             None => "<span class=\"muted\">none</span>".to_owned(),
@@ -612,6 +662,20 @@ impl Files {
     }
 }
 
+/// What a release says in place of its files when this relay holds none of
+/// them, on every page that shows a release.
+const NO_FILES: &str = "<p class=\"muted small\">This release names no file this relay holds.</p>";
+
+/// The length in bytes a file's `size` tag states, if it states one.
+fn stated_size(file: &Event) -> Option<u64> {
+    first_tag_value(file, "size").and_then(|size| size.trim().parse().ok())
+}
+
+/// A file's size as its table cell shows it: a dash when it states none.
+fn size_cell(size: Option<u64>) -> String {
+    size.map(human_size).unwrap_or_else(|| "—".to_owned())
+}
+
 /// A size in bytes as people read it, in decimal units. A pure function.
 fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["kB", "MB", "GB", "TB"];
@@ -689,8 +753,7 @@ fn commit_id(value: &str) -> Option<&str> {
 /// it.
 fn files_table(rows: &[&Event], repo_path: Option<&str>) -> String {
     if rows.is_empty() {
-        return "<p class=\"muted small\">This release names no file this relay holds.</p>"
-            .to_owned();
+        return NO_FILES.to_owned();
     }
     let mut out = String::from(
         "<div class=\"box table-wrap\"><table class=\"data-table\" data-assets><thead><tr>\
@@ -724,10 +787,7 @@ fn files_table(rows: &[&Event], repo_path: Option<&str>) -> String {
                 escape(variant)
             ));
         }
-        let size = first_tag_value(asset, "size")
-            .and_then(|size| size.trim().parse::<u64>().ok())
-            .map(human_size)
-            .unwrap_or_else(|| "—".to_owned());
+        let size = size_cell(stated_size(asset));
         let hash = first_tag_value(asset, "x").map(str::trim).unwrap_or("");
         let hash_html = match short_hash(hash) {
             Some(short) => format!(
@@ -774,7 +834,44 @@ fn files_table(rows: &[&Event], repo_path: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+
     use super::*;
+
+    fn sign(keys: &Keys, at: u64, tags: &[&[&str]]) -> Event {
+        EventBuilder::new(Kind::from(RELEASE), "")
+            .tags(
+                tags.iter()
+                    .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+            )
+            .custom_created_at(Timestamp::from(at))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_release_that_was_replaced_is_not_shown_whatever_replaced_it() {
+        let maintainer = Keys::generate();
+        let repo = RepoAddress::new(maintainer.public_key(), "proj").unwrap();
+        let (a, commit) = (repo.coordinate(), "1a".repeat(20));
+        let first = sign(
+            &maintainer,
+            100,
+            &[
+                &["d", "proj@v1"],
+                &["a", &a],
+                &["version", "v1"],
+                &["commit", &commit],
+            ],
+        );
+        assert_eq!(among(&repo, [first.clone()]).len(), 1);
+        // The same address again, no longer a release of this repo: the
+        // address's current event decides, so the first does not come back.
+        let replaced = sign(&maintainer, 200, &[&["d", "proj@v1"], &["version", "v1"]]);
+        assert!(among(&repo, [first.clone(), replaced.clone()]).is_empty());
+        assert!(among(&repo, [replaced, first]).is_empty());
+    }
 
     #[test]
     fn sizes_hashes_and_platforms_read_as_people_say_them() {
@@ -794,5 +891,33 @@ mod tests {
         );
         assert_eq!(commit_id(&"a".repeat(40)), Some("a".repeat(40).as_str()));
         assert_eq!(commit_id("a1b2c3d"), None);
+    }
+
+    #[test]
+    fn a_link_is_labelled_with_the_host_it_goes_to() {
+        assert_eq!(host("https://arweave.net/tx"), "arweave.net");
+        assert_eq!(host("https://arweave.net@evil.example/tx"), "evil.example");
+        assert_eq!(host("https://a:b@evil.example:8443?x"), "evil.example:8443");
+        assert_eq!(host("https://good.example\\@evil.example/"), "good.example");
+    }
+
+    #[test]
+    fn a_gateway_is_an_https_origin_and_nothing_more() {
+        assert_eq!(origin("https://arweave.net"), Some("https://arweave.net"));
+        assert_eq!(origin("https://arweave.net/"), Some("https://arweave.net"));
+        assert_eq!(origin("https://gw.test:8443"), Some("https://gw.test:8443"));
+        for not_one in [
+            "http://arweave.net",
+            "https://arweave.net@evil.example",
+            "https://arweave.net/raw",
+            "https://arweave.net//",
+            "https://arweave.net?x=1",
+            "https://arweave.net#x",
+            "https://arweave.net:",
+            "https://arweave.net:port",
+            "https://",
+        ] {
+            assert_eq!(origin(not_one), None, "{not_one}");
+        }
     }
 }

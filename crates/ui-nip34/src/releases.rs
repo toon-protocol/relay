@@ -6,13 +6,13 @@
 //! how one is drawn is [`crate::release`]'s; this module is the page around
 //! them. The relay never fetches a file (ADR 0001): the page lists where
 //! each one is, and the visitor's browser downloads it and checks its
-//! SHA-256.
+//! SHA-256, which is the one thing the page's policy allows beyond an event
+//! page's (ADR 0013).
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 
-use crate::git::CONTENT_SECURITY_POLICY_VALUE;
 use crate::markup::{Tab, repo_header};
 use crate::release::{self, Downloads, Files, releases_path};
 use crate::repo::RepoAddress;
@@ -20,6 +20,13 @@ use crate::{
     PREFIX, Pages, SCRIPT, escape, html_with, lineage, names, not_found, repo_path, repo_preview,
     resolve_repo,
 };
+
+/// What the Releases tab may load once it carries the browser half
+/// (ADR 0013): an event page's policy, and connections to `https` anywhere,
+/// which is how the browser asks a gateway for a file. It is narrower than a
+/// git page's policy: the tab draws no image from anywhere else.
+const CONTENT_SECURITY_POLICY_VALUE: &str =
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https:";
 
 pub(crate) async fn page(
     State(pages): State<Pages>,

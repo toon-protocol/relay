@@ -267,14 +267,24 @@ Blossom", and either links to the tag's release on the Releases tab or says
 the tag has no release. A tag's release is the maintainer's release whose
 `version` is the tag's name. The relay cannot know whether the objects are
 still held, so the browser decides; it only links to the release and never
-downloads it. Which page is a tag's:
+downloads it.
+
+A release is a copy of the commit the tag pointed at when it was released.
+When the release's `commit` is the commit the tag points at now, the page
+says "Its release is a permanent copy of this version." When the tag has
+moved since, it says "Tag v1.2.0 was released at commit 4d1c0e7, not the
+commit this page shows: its release is a permanent copy of that commit."
+
+The notice is the same on every page of a tag: the tree, a file, the commit
+log and the commit. Which page is a tag's:
 
 - a tree, file or commit log page reached by the tag's name, unless a branch
   has the same name;
 - a page reached by a commit id (every `/commit/<sha>` page is) when a tag in
   the repo state points at that commit, through the tag's peeled `^{}` entry
   if the state has one. With several such tags, the one with the newest
-  release is named, else the first by name.
+  release of that commit is named, else the one with the newest release,
+  else the first by name.
 
 A branch's page, and a commit no tag points at, keep "this object is no longer
 held".
@@ -284,7 +294,9 @@ every release its maintainer made of it
 ([`../nips/nip-releases.md`](../nips/nip-releases.md)), newest first by date.
 The releases are the kind `30063` events signed by the key that signed the
 `30617` whose `a` tag is the repository's address; one from any other key is
-not listed. Each release has the element id `release-<tag name>`, so
+not listed. Neither is one with no `version`, no `commit`, or a `d` that is
+not `<repo d>@<version>`: the tag name is read from `version` alone. Each
+release has the element id `release-<tag name>`, so
 `/repo/<npub>/<d>/releases#release-v1.2.0` links to one. It shows:
 
 - the tag name, the commit and the date, then the release notes;
@@ -293,17 +305,36 @@ not listed. Each release has the element id `release-<tag name>`, so
   bundle once it is downloaded;
 - each file's name, size and whole sha256, and a link to it on each gateway:
   the gateways the file's own `arweave` tag names, in order, then the
-  operator's `TOON_UI_ARWEAVE_GATEWAYS`. Only `https` URLs are listed.
+  operator's `TOON_UI_ARWEAVE_GATEWAYS`. Only `https` URLs are listed, and a
+  gateway a file names only if it is an origin (no user name, path or
+  query). Each link is labelled with the host it goes to. A file with no
+  `name` is called `<repo d>-<tag name>.bundle` if it is the bundle, else
+  the first 16 hex digits of its sha256.
 
 The relay fetches no file. Each file has a Download button, which the page's
 script acts on: it asks the gateways in that order, hashes the bytes as they
 arrive, and saves the first answer whose sha256 is the one in the signed
 `3063`. A gateway that answers with other bytes, or more than the signed
-`size`, is passed over. When none serves the signed file the page says
-"SHA-256 mismatch: no gateway served the file the maintainer signed. Nothing
-was saved." (or that no gateway could be reached). A file is at most 100 MiB,
-the cap on a whole release. A gateway link itself is a plain download with
-no check. A relay with no built assets shows the links and no button.
+`size`, is passed over. When none serves the signed file the page says which
+it was:
+
+- "SHA-256 mismatch: no gateway served the file the maintainer signed.
+  Nothing was saved." when a gateway served other bytes;
+- "No gateway served this file: each one that answered returned an error.
+  Nothing was saved." when none served bytes and at least one answered with
+  an HTTP error, such as a 404;
+- "No gateway could be reached. Nothing was saved." when none answered. A
+  gateway that does not let other sites read it also counts as no answer.
+
+A file is at most 100 MiB, the cap on a whole release. A gateway link itself
+is a plain download with no check. A relay with no built assets shows the
+links and no button.
+
+With the script, the tab is sent with
+`default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https:`
+so the browser can reach the gateways
+([ADR 0013](../adr/0013-the-releases-tab-downloads-from-gateways.md));
+without it, the tab keeps the plain event-page policy.
 
 **Link previews.** A repository's home carries Open Graph and X card tags,
 so a `/repo` link posted elsewhere unfurls into a card: `owner / name`, the
