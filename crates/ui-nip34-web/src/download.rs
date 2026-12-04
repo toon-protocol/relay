@@ -3,8 +3,9 @@
 //! The Releases tab lists, per file, the gateways to try and the SHA-256 the
 //! maintainer signed (`docs/nips/nip-releases.md`, "Gateways"). [`download`]
 //! asks each in order and keeps the first answer whose bytes hash to it; a
-//! gateway that serves anything else is passed over, and the visitor is told
-//! when none served the signed file.
+//! gateway that serves anything else is passed over. When none served the
+//! signed file the visitor is told which it was: a gateway served other
+//! bytes, the gateways answered that they do not have it, or none answered.
 //!
 //! A release may be 100 MiB, so the bytes are never gathered here: a
 //! [`Stream`] hands each chunk over to be hashed as it arrives and keeps the
@@ -25,9 +26,13 @@ pub const MAX_FILE: u64 = 100 * 1024 * 1024;
 
 /// What a page says after a download whose bytes matched.
 pub const VERIFIED: &str = "Saved. Its SHA-256 matches the maintainer's signed release.";
-/// What a page says when a gateway answered, but none with the signed file.
+/// What a page says when a gateway served bytes, but none the signed file.
 pub const MISMATCH: &str =
     "SHA-256 mismatch: no gateway served the file the maintainer signed. Nothing was saved.";
+/// What a page says when no gateway served bytes and at least one answered
+/// with an error status (a 404, say).
+pub const NOT_SERVED: &str =
+    "No gateway served this file: each one that answered returned an error. Nothing was saved.";
 /// What a page says when no gateway answered at all.
 pub const UNREACHABLE: &str = "No gateway could be reached. Nothing was saved.";
 
@@ -45,18 +50,6 @@ pub struct ReleaseFile {
     pub urls: Vec<String>,
 }
 
-/// Why a file was not saved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Refused {
-    /// At least one gateway answered, and none with bytes that hash to the
-    /// signed sha256.
-    #[error("{MISMATCH}")]
-    Mismatch,
-    /// No gateway answered.
-    #[error("{UNREACHABLE}")]
-    Unreachable,
-}
-
 /// Getting a body from an `https` URL without gathering it: every chunk is
 /// shown to `seen` in order, and the whole body comes back as whatever the
 /// implementation keeps it in. [`download`] only ever asks for `https` URLs.
@@ -65,7 +58,8 @@ pub trait Stream {
     type Body;
 
     /// The body at `url`, each chunk shown to `seen` first; or
-    /// [`Error::Oversized`] past `limit` bytes, or [`Error::Failed`].
+    /// [`Error::Oversized`] past `limit` bytes, [`Error::Refused`] for an
+    /// error status, or [`Error::Failed`] for no answer.
     fn get(
         &self,
         url: &str,
@@ -74,28 +68,33 @@ pub trait Stream {
     ) -> impl Future<Output = Result<Self::Body, Error>>;
 }
 
-/// `file` from the first of its `https` URLs whose bytes hash to its sha256,
-/// with the URL that served it. A gateway is never asked for more than the
-/// signed size, nor more than [`MAX_FILE`].
-pub async fn download<S: Stream>(
-    net: &S,
-    file: &ReleaseFile,
-) -> Result<(S::Body, String), Refused> {
+/// `file` from the first of its `https` URLs whose bytes hash to its sha256.
+/// A gateway is never asked for more than the signed size, nor more than
+/// [`MAX_FILE`].
+///
+/// When no URL serves it, the error says the worst that happened:
+/// [`Error::Mismatch`] if any gateway served other bytes, else
+/// [`Error::NotServed`] if any answered with an error status, else
+/// [`Error::Unreachable`].
+pub async fn download<S: Stream>(net: &S, file: &ReleaseFile) -> Result<S::Body, Error> {
     let limit = file.size.unwrap_or(MAX_FILE).min(MAX_FILE);
-    let mut answered = false;
+    let (mut lied, mut refused) = (false, false);
     for url in file.urls.iter().filter(|url| url.starts_with("https://")) {
         let mut hasher = Sha256::new();
         match net.get(url, limit, &mut |chunk| hasher.update(chunk)).await {
-            Ok(body) if hex(&hasher.finalize()) == file.sha256 => return Ok((body, url.clone())),
+            Ok(body) if hex(&hasher.finalize()) == file.sha256 => return Ok(body),
             // Other bytes, or more of them than were signed: not the file.
-            Ok(_) | Err(Error::Oversized) => answered = true,
+            Ok(_) | Err(Error::Oversized) => lied = true,
+            Err(Error::Refused) => refused = true,
             Err(_) => {}
         }
     }
-    Err(if answered {
-        Refused::Mismatch
+    Err(if lied {
+        Error::Mismatch
+    } else if refused {
+        Error::NotServed
     } else {
-        Refused::Unreachable
+        Error::Unreachable
     })
 }
 
@@ -111,7 +110,8 @@ mod tests {
 
     use super::*;
 
-    /// The fake network, remembering what it was asked for.
+    /// The fake network, remembering what it was asked for. A host named
+    /// `refusing.test` answers every request with an HTTP error.
     struct Asked {
         table: Table,
         urls: RefCell<Vec<String>>,
@@ -127,6 +127,9 @@ mod tests {
             seen: &mut dyn FnMut(&[u8]),
         ) -> Result<Vec<u8>, Error> {
             self.urls.borrow_mut().push(url.to_owned());
+            if url.starts_with("https://refusing.test/") {
+                return Err(Error::Refused);
+            }
             self.table.get(url, limit, seen).await
         }
     }
@@ -171,9 +174,8 @@ mod tests {
             "https://honest.test/tx",
             "https://never.test/tx",
         ];
-        let (body, from) = download(&net, &file(&urls)).await.unwrap();
+        let body = download(&net, &file(&urls)).await.unwrap();
         assert_eq!(body, BUNDLE);
-        assert_eq!(from, "https://honest.test/tx");
         // Plain http is never asked, and nothing is asked after the match.
         assert_eq!(
             *net.urls.borrow(),
@@ -196,9 +198,29 @@ mod tests {
             let refused = download(&net, &file(&["https://gone.test/tx", url]))
                 .await
                 .unwrap_err();
-            assert_eq!(refused, Refused::Mismatch, "{url}");
+            assert_eq!(refused, Error::Mismatch, "{url}");
             assert_eq!(refused.to_string(), MISMATCH);
         }
+        // A gateway that has no such file does not make the lie less of one.
+        let urls = ["https://refusing.test/tx", "https://liar.test/tx"];
+        let refused = download(&net, &file(&urls)).await.unwrap_err();
+        assert_eq!(refused, Error::Mismatch);
+    }
+
+    #[tokio::test]
+    async fn a_file_every_gateway_answers_for_with_an_error_is_not_served() {
+        let net = network(&[]);
+        // One gateway says it has no such file; the other says nothing.
+        let urls = ["https://gone.test/tx", "https://refusing.test/tx"];
+        let refused = download(&net, &file(&urls)).await.unwrap_err();
+        assert_eq!(refused, Error::NotServed);
+        assert_eq!(
+            refused.to_string(),
+            "No gateway served this file: each one that answered returned an error. \
+             Nothing was saved."
+        );
+        assert_eq!(refused.to_string(), NOT_SERVED);
+        assert_eq!(*net.urls.borrow(), urls);
     }
 
     #[tokio::test]
@@ -209,7 +231,8 @@ mod tests {
             &[],
         ] {
             let refused = download(&net, &file(urls)).await.unwrap_err();
-            assert_eq!(refused, Refused::Unreachable);
+            assert_eq!(refused, Error::Unreachable);
+            assert_eq!(refused.to_string(), UNREACHABLE);
         }
         assert_eq!(*net.urls.borrow(), ["https://gone.test/tx"]);
     }
@@ -219,10 +242,10 @@ mod tests {
         let net = network(&[("https://a.test/tx", BUNDLE)]);
         let mut unsized_file = file(&["https://a.test/tx"]);
         unsized_file.size = None;
-        assert_eq!(download(&net, &unsized_file).await.unwrap().0, BUNDLE);
+        assert_eq!(download(&net, &unsized_file).await.unwrap(), BUNDLE);
         // A signed size past the cap asks for no more than the cap.
         unsized_file.size = Some(u64::MAX);
-        assert_eq!(download(&net, &unsized_file).await.unwrap().0, BUNDLE);
+        assert_eq!(download(&net, &unsized_file).await.unwrap(), BUNDLE);
     }
 
     #[test]

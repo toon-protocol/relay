@@ -10,6 +10,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{Blob, BlobPropertyBag, Document, Element, Event, HtmlElement, Url};
 
+use crate::Error;
 use crate::browser::Browser;
 use crate::download::{ReleaseFile, VERIFIED, download};
 
@@ -73,14 +74,17 @@ async fn save(document: Document, button: Element, file: ReleaseFile) {
     let _ = button.set_attribute("disabled", "");
     say(DOWNLOADING, "downloading", "small muted");
     match download(&Browser, &file).await {
-        Ok((parts, _)) if hand_over(&document, &parts, &file.name) => {
+        Ok(parts) if hand_over(&document, &parts, &file.name) => {
             say(VERIFIED, "verified", "small added");
         }
         Ok(_) => say(NOT_SAVED, "unsaved", "small removed"),
         Err(refused) => {
             let result = match refused {
-                crate::Refused::Mismatch => "mismatch",
-                crate::Refused::Unreachable => "unreachable",
+                Error::Mismatch => "mismatch",
+                Error::NotServed => "not-served",
+                Error::Unreachable => "unreachable",
+                // `download` ends in one of the three above.
+                Error::Oversized | Error::Refused | Error::Failed | Error::Unheld => "failed",
             };
             say(&refused.to_string(), result, "small removed");
         }

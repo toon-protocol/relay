@@ -580,6 +580,7 @@ mod tests {
             layout.tag = Some(crate::Tag {
                 name: "v0.9.0".into(),
                 release: release.map(str::to_owned),
+                released_commit: None,
             });
             layout
         };
@@ -607,6 +608,25 @@ mod tests {
                 "{kind:?}"
             );
         }
+        // The tag moved after it was released: the release is a copy of the
+        // commit it was released at, and the page says which.
+        let mut layout = tagged(&repo, PageKind::Tree, &[], Some("/r#release-v0.9.0"));
+        layout.tag.as_mut().unwrap().released_commit =
+            Some("4d1c0e7b2a95f3c86e1b7a0d9c4f2e8b5a3d6c19".into());
+        let content = build(&repo.table, &layout).await;
+        assert_eq!(
+            crate::notice(&layout, &content),
+            Some(crate::Notice {
+                message: "The git objects of tag v0.9.0 are no longer on Blossom. \
+                          Tag v0.9.0 was released at commit 4d1c0e7, not the commit this page \
+                          shows: its release is a permanent copy of that commit."
+                    .into(),
+                release: Some(crate::ReleaseLink {
+                    href: "/r#release-v0.9.0".into(),
+                    text: "Go to release v0.9.0".into(),
+                }),
+            })
+        );
         // A file that is held is still just the file.
         let layout = tagged(
             &repo,

@@ -30,7 +30,7 @@ mod testing;
 mod view;
 
 pub use download::{
-    MAX_FILE, MISMATCH, Refused, ReleaseFile, Stream, UNREACHABLE, VERIFIED, download,
+    MAX_FILE, MISMATCH, NOT_SERVED, ReleaseFile, Stream, UNREACHABLE, VERIFIED, download,
 };
 pub use history::{
     Body, CommitLink, CommitView, FileView, Files, HISTORY_ENDS, Log, LogRow, PAGE_SIZE,

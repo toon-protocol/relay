@@ -5,6 +5,7 @@ use std::future::Future;
 use git_objects::{Limits, ObjectId, ObjectKind, RawObject, read_loose, verify_body};
 
 use crate::Layout;
+use crate::download::{MISMATCH, NOT_SERVED, UNREACHABLE};
 
 /// The most bytes an object may be (2 MiB).
 pub const MAX_OBJECT: u64 = 2 * 1024 * 1024;
@@ -12,27 +13,45 @@ pub const MAX_OBJECT: u64 = 2 * 1024 * 1024;
 /// What a page says in place of an object it could not get.
 pub const NO_LONGER_HELD: &str = "this object is no longer held";
 
-/// Why a URL gave no bytes, or an object could not be had.
+/// Why a URL gave no bytes, an object could not be had, or a release's file
+/// was not saved. The crate's one error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    /// One URL answered with more than the size limit.
-    #[error("the object is over the 2 MiB limit")]
+    /// One URL answered with more bytes than it was asked for.
+    #[error("the answer is over the size limit")]
     Oversized,
-    /// One URL was not found, refused, timed out or unreachable.
-    #[error("the object could not be fetched")]
+    /// One URL answered, with an HTTP status that is not a success: the
+    /// server was reached and does not serve this (a 404, say).
+    #[error("the server answered with an error status")]
+    Refused,
+    /// One URL gave no answer: it timed out, was unreachable, or the browser
+    /// would not let the page read it.
+    #[error("the URL gave no answer")]
     Failed,
     /// The object is missing, oversized or not what its id says, from every
     /// place it was looked for.
     #[error("{NO_LONGER_HELD}")]
     Unheld,
+    /// A release's file: at least one gateway served bytes, and none served
+    /// bytes that hash to the signed sha256.
+    #[error("{MISMATCH}")]
+    Mismatch,
+    /// A release's file: no gateway served any bytes, and at least one
+    /// answered with an error status.
+    #[error("{NOT_SERVED}")]
+    NotServed,
+    /// A release's file: no gateway answered at all.
+    #[error("{UNREACHABLE}")]
+    Unreachable,
 }
 
 /// Getting bytes from an `https` URL: at most `limit` bytes, with a timeout.
 /// [`load`] only ever asks for `https` URLs. The browser implements it with
 /// `fetch`; tests with a table.
 pub trait Fetch {
-    /// The bytes at `url`, or [`Error::Oversized`] past `limit`, or
-    /// [`Error::Failed`].
+    /// The bytes at `url`, or [`Error::Oversized`] past `limit`,
+    /// [`Error::Refused`] for an error status, or [`Error::Failed`] for no
+    /// answer.
     fn get(&self, url: &str, limit: u64) -> impl Future<Output = Result<Vec<u8>, Error>>;
 }
 
@@ -183,6 +202,7 @@ mod tests {
             page.tag = Some(Tag {
                 name: "v1.0.0".into(),
                 release: Some("/repo/x/y/releases#release-v1.0.0".into()),
+                released_commit: None,
             });
             let content = build(&fetch, &page).await;
             assert_eq!(content, Content::Unheld);

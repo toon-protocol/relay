@@ -150,7 +150,8 @@ async fn read(
         .dyn_into()
         .map_err(|_| Error::Failed)?;
     if !response.ok() {
-        return Err(Error::Failed.into());
+        // An answer, though not the bytes: the server does not serve this.
+        return Err(Error::Refused.into());
     }
     let declared = response
         .headers()
