@@ -900,3 +900,5 @@ mark { background: var(--brand-soft); color: inherit; border-radius: 2px; paddin
 .release-clone > * + * { margin-top: 6px; }
 .release-clone p { margin: 0; }
 .hash { overflow-wrap: anywhere; }
+.release .data-table td:nth-child(2) { white-space: nowrap; }
+.release [data-download-status]:not(:empty) { display: block; margin: 4px 0; }

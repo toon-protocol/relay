@@ -195,7 +195,9 @@ describe('relay image conformance: /repo releases', () => {
           .locator('[data-download-status="verified"]')
           .waitFor();
         expect(
-          await row(files.bundle).locator('[data-download-status]').textContent()
+          await row(files.bundle)
+            .locator('[data-download-status]')
+            .textContent()
         ).toBe(VERIFIED);
         expect(download.suggestedFilename()).toBe(files.bundle.name);
         expect(

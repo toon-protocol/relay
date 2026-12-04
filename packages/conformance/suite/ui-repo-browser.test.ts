@@ -5,7 +5,11 @@ import { chromium, type Browser } from 'playwright';
 import { afterAll, beforeAll, describe, expect } from 'vitest';
 import { commitOf, gitObject, treeOf } from './harness/git-fixture.js';
 import { startRelay, type RunningRelay } from './harness/relay-container.js';
-import { ALIAS, stubGateway, type StubGateway } from './harness/stub-gateway.js';
+import {
+  ALIAS,
+  stubGateway,
+  type StubGateway,
+} from './harness/stub-gateway.js';
 import { pubkeyOf, publishOk, sign } from './harness/wire.js';
 import { conformanceTest, imageUnderTest } from './implementation.js';
 
