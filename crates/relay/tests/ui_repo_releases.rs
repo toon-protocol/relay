@@ -473,3 +473,109 @@ async fn a_release_without_built_assets_only_links_to_its_gateways() {
     );
     assert_eq!(page.matches("data-asset=").count(), 1, "{page}");
 }
+
+/// The "Latest release" card of the repo's `/social` page.
+#[cfg(feature = "ui-social")]
+fn latest_release_card(page: &str) -> &str {
+    let from = position(page, "data-latest-release");
+    let card = &page[from..];
+    &card[..card.find("<div class=\"side-card\"").unwrap_or(card.len())]
+}
+
+#[cfg(feature = "ui-social")]
+#[tokio::test]
+async fn the_latest_release_card_finds_a_release_linked_straight_to_the_repo() {
+    let running = running().await;
+    let relay = &running.relay;
+    let (maintainer, stranger) = (Keys::generate(), Keys::generate());
+    let now = Timestamp::now().as_secs();
+    let address = announce(relay, &maintainer, "proj", now - 500).await;
+    let commit = "a".repeat(40);
+    let social = format!("/social/r/{}/proj", npub(&maintainer));
+    assert!(
+        !get(relay, &social).await.1.contains("data-latest-release"),
+        "no release, no card"
+    );
+    for (keys, tag_name, at) in [
+        (&maintainer, "v1.0.0", now - 400),
+        // The newest by date is the latest, as the Releases tab orders them.
+        (&maintainer, "v0.9.1", now - 300),
+        (&stranger, "v6.6.6", now - 200),
+    ] {
+        store(
+            relay,
+            &release(keys, &address, tag_name, &commit, at, "", &[]),
+        )
+        .await;
+    }
+    let (status, page) = get(relay, &social).await;
+    assert_eq!(status, StatusCode::OK);
+    let card = latest_release_card(&page);
+    assert!(card.contains("<h2>Latest release</h2>"), "{card}");
+    assert!(
+        card.contains(&format!(
+            "href=\"/repo/{}/proj/releases#release-v0.9.1\">v0.9.1</a>",
+            npub(&maintainer)
+        )),
+        "{card}"
+    );
+    assert!(!card.contains("v1.0.0"), "{card}");
+    assert!(!card.contains("v6.6.6"), "{card}");
+}
+
+#[cfg(feature = "ui-social")]
+#[tokio::test]
+async fn the_latest_release_card_still_shows_a_release_reached_through_an_app() {
+    let running = running().await;
+    let relay = &running.relay;
+    let maintainer = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let address = announce(relay, &maintainer, "proj", now - 500).await;
+    store(
+        relay,
+        &event(
+            &maintainer,
+            32_267,
+            now - 400,
+            "",
+            &[&["d", "dev.proj.app"], &["name", "Proj App"], &["a", &address]],
+        ),
+    )
+    .await;
+    // NIP-82's own link: `i` names the app, and nothing names the repo.
+    store(
+        relay,
+        &event(
+            &maintainer,
+            30_063,
+            now - 300,
+            "",
+            &[
+                &["d", "dev.proj.app@2.0.0"],
+                &["i", "dev.proj.app"],
+                &["version", "2.0.0"],
+            ],
+        ),
+    )
+    .await;
+    let social = format!("/social/r/{}/proj", npub(&maintainer));
+    let (_, page) = get(relay, &social).await;
+    let card = latest_release_card(&page).to_owned();
+    let app_row = format!(
+        "href=\"/social/app/{}/dev.proj.app\">Proj App</a> <span class=\"mono\">2.0.0</span>",
+        npub(&maintainer)
+    );
+    assert!(card.contains(&app_row), "{card}");
+    assert!(!card.contains("/releases"), "{card}");
+
+    // A release linked straight to the repo joins it; the app's stays.
+    store(
+        relay,
+        &release(&maintainer, &address, "v2.1.0", &"a".repeat(40), now - 200, "", &[]),
+    )
+    .await;
+    let (_, page) = get(relay, &social).await;
+    let card = latest_release_card(&page);
+    assert!(card.contains("#release-v2.1.0\">v2.1.0</a>"), "{card}");
+    assert!(card.contains(&app_row), "{card}");
+}

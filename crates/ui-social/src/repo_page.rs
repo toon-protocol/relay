@@ -325,7 +325,8 @@ async fn page(pages: &Pages, owner: &str, d: &str, tab: Tab, query: Option<&str>
     };
     let report_targets = relay_ui::stored!(crate::reports::repo_targets(store, &card).await);
     let found_reports = relay_ui::stored!(crate::reports::load(store, &report_targets).await);
-    let mut extras = relay_ui::stored!(crate::apps::repo_sidebar(store, &card).await);
+    let mut extras =
+        relay_ui::stored!(crate::apps::repo_sidebar(store, &card, &pages.links()).await);
     extras.push_str(&relay_ui::stored!(
         crate::bounties::repo_sidebar(store, &repo).await
     ));

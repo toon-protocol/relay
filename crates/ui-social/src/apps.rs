@@ -33,7 +33,7 @@ use nostr::types::Timestamp;
 use relay_ui::ReadOnlyStore;
 use relay_ui::chrome::{Profiles, ago, escape, icon, name, npub, percent_encode, plain_name, svg};
 use relay_ui::reading::{self, d_tag, every_tag_value, first_tag_value, newest, supersedes};
-use ui_nip34::card::{RepoCard, plural};
+use ui_nip34::card::{Links, RepoCard, plural};
 use ui_nip34::release::{self, Files, Release, channels, on_channel, platform_label};
 use ui_nip34::repo::RepoAddress;
 
@@ -453,19 +453,41 @@ fn add_known_targets(app: &App, releases: &[Release], files: &Files, targets: &m
     }
 }
 
-/// The repo page's "Latest release" card: the newest release of each app
-/// the makers publish for the repo, or nothing when there is none.
+/// The repo page's "Latest release" card: the newest release the
+/// maintainer linked straight to the repo (`docs/nips/nip-releases.md`),
+/// which is the first one on its Releases tab, then the newest release of
+/// each app the makers publish for the repo; or nothing when there is none.
 pub(crate) async fn repo_sidebar(
     store: &ReadOnlyStore,
     card: &RepoCard,
+    links: &Links,
 ) -> Result<String, StoreError> {
-    let apps = apps_of_repo(store, card).await?;
     let mut rows = String::new();
+    let direct = release::of_repo(store, card.address()).await?;
+    let releases_tab = links.repo_path(card.address());
+    if let Some(release) = direct.first() {
+        let version = escape(release.version());
+        let name = match &releases_tab {
+            Some(repo_path) => format!(
+                "<a class=\"strong mono\" href=\"{}\">{version}</a>",
+                escape(&release.path(repo_path))
+            ),
+            None => format!("<span class=\"strong mono\">{version}</span>"),
+        };
+        rows.push_str(&format!(
+            "<li data-repo-release>{name}<div class=\"muted small\">released {} &middot; \
+             a permanent copy on Arweave</div></li>",
+            ago(release.at()),
+        ));
+    }
+    let apps = apps_of_repo(store, card).await?;
+    let mut from_apps = false;
     for app in apps.iter().take(3) {
         let releases = load_releases(store, app.address()).await?;
         let Some(release) = release::latest(&releases) else {
             continue;
         };
+        from_apps = true;
         rows.push_str(&format!(
             "<li><a class=\"strong\" href=\"{}\">{}</a> <span class=\"mono\">{}</span>\
              <div class=\"muted small\">{} channel &middot; {}</div></li>",
@@ -487,10 +509,22 @@ pub(crate) async fn repo_sidebar(
         }
         return Ok(String::new());
     }
-    Ok(format!(
-        "<div class=\"side-card\" data-latest-release><h2>Latest release</h2><ul class=\"plain\">{rows}</ul>\
-         <p class=\"muted small\">From the makers' app listing (NIP-82, an open draft).</p></div>"
-    ))
+    let mut out = format!(
+        "<div class=\"side-card\" data-latest-release><h2>Latest release</h2><ul class=\"plain\">{rows}</ul>"
+    );
+    if let (false, Some(repo_path)) = (direct.is_empty(), &releases_tab) {
+        out.push_str(&format!(
+            "<p class=\"small\"><a href=\"{}\">All releases</a></p>",
+            escape(&release::releases_path(repo_path))
+        ));
+    }
+    if from_apps {
+        out.push_str(
+            "<p class=\"muted small\">From the makers' app listing (NIP-82, an open draft).</p>",
+        );
+    }
+    out.push_str("</div>");
+    Ok(out)
 }
 
 /// An app's icon: its `https` icon, else its initials.
