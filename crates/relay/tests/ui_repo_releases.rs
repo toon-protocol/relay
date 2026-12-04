@@ -1,0 +1,475 @@
+//! A repo's Releases tab (`/repo/<npub>/<d>/releases`, #385) and the social
+//! repo page's "Latest release" card, over events written through
+//! `POST /write` and read through the router with no socket. The event
+//! formats are `docs/nips/nip-releases.md`.
+#![cfg(feature = "ui-repo")]
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::{delivery, running, running_with, write};
+use http_body_util::BodyExt;
+use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind, Tag};
+use nostr::key::Keys;
+use nostr::nips::nip19::ToBech32;
+use nostr::types::Timestamp;
+use tower::ServiceExt;
+
+async fn get(relay: &relay::Relay, path: &str) -> (StatusCode, String) {
+    let response = relay
+        .read_router()
+        .oneshot(Request::get(path).body(Body::empty()).expect("a request"))
+        .await
+        .expect("infallible");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn event(keys: &Keys, kind: u16, at: u64, content: &str, tags: &[&[&str]]) -> Event {
+    EventBuilder::new(Kind::from(kind), content)
+        .tags(
+            tags.iter()
+                .map(|tag| Tag::parse(tag.iter().copied()).expect("a tag")),
+        )
+        .custom_created_at(Timestamp::from(at))
+        .finalize(keys)
+        .expect("signs")
+}
+
+async fn store(relay: &relay::Relay, event: &Event) {
+    assert_eq!(write(relay, delivery(event)).await.0, 200);
+}
+
+fn npub(keys: &Keys) -> String {
+    keys.public_key().to_bech32().expect("encodes")
+}
+
+/// Announces the repo `d` as `owner` and returns its address.
+async fn announce(relay: &relay::Relay, owner: &Keys, d: &str, at: u64) -> String {
+    store(
+        relay,
+        &event(owner, 30_617, at, "", &[&["d", d], &["name", d]]),
+    )
+    .await;
+    format!("30617:{}:{d}", owner.public_key().to_hex())
+}
+
+/// A release (kind 30063) of the repo at `address`, signed by `keys`, as the
+/// NIP lays it out, with `more` tags after the required ones.
+fn release(
+    keys: &Keys,
+    address: &str,
+    tag_name: &str,
+    commit: &str,
+    at: u64,
+    notes: &str,
+    more: &[&[&str]],
+) -> Event {
+    let repo_d = address.rsplit(':').next().expect("an address has a d");
+    let d = format!("{repo_d}@{tag_name}");
+    let mut tags: Vec<&[&str]> = Vec::new();
+    let (d_tag, a_tag, version, commit_tag) = (
+        ["d", d.as_str()],
+        ["a", address],
+        ["version", tag_name],
+        ["commit", commit],
+    );
+    tags.extend([&d_tag[..], &a_tag[..], &version[..], &commit_tag[..]]);
+    tags.extend(more);
+    event(keys, 30_063, at, notes, &tags)
+}
+
+/// Where `needle` starts in `page`, which must hold it.
+fn position(page: &str, needle: &str) -> usize {
+    page.find(needle)
+        .unwrap_or_else(|| panic!("the page lacks {needle}: {page}"))
+}
+
+#[tokio::test]
+async fn the_releases_tab_lists_the_maintainers_releases_newest_first() {
+    let running = running().await;
+    let relay = &running.relay;
+    let (maintainer, stranger) = (Keys::generate(), Keys::generate());
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    let other_repo = announce(relay, &maintainer, "other", 11).await;
+    let (old, new) = ("1a".repeat(20), "2b".repeat(20));
+    store(
+        relay,
+        &release(&maintainer, &address, "v1.0.0", &old, 100, "First.", &[]),
+    )
+    .await;
+    store(
+        relay,
+        &release(&maintainer, &address, "v1.1.0", &new, 200, "Second.", &[]),
+    )
+    .await;
+    // Not this repo's, and not the maintainer's: neither is listed.
+    store(
+        relay,
+        &release(&maintainer, &other_repo, "v9.0.0", &old, 300, "Other.", &[]),
+    )
+    .await;
+    store(
+        relay,
+        &release(&stranger, &address, "v6.6.6", &old, 400, "Forged.", &[]),
+    )
+    .await;
+
+    let base = format!("/repo/{}/proj", npub(&maintainer));
+    let (status, page) = get(relay, &format!("{base}/releases")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page.contains(&format!(
+            "href=\"{base}/releases\" aria-current=\"page\""
+        )),
+        "the Releases tab is current: {page}"
+    );
+    assert!(
+        position(&page, "data-release=\"v1.1.0\"") < position(&page, "data-release=\"v1.0.0\""),
+        "newest first"
+    );
+    assert!(!page.contains("v9.0.0"), "{page}");
+    assert!(!page.contains("v6.6.6"), "{page}");
+    assert!(!page.contains("Forged."), "{page}");
+
+    // Every page of the repo offers the tab.
+    let (_, home) = get(relay, &base).await;
+    assert!(home.contains(&format!("href=\"{base}/releases\"")), "{home}");
+}
+
+/// A file (kind 3063) as the NIP lays it out: on Arweave as `tx`, fetched
+/// from `gateways`.
+#[allow(clippy::too_many_arguments)]
+fn file(
+    keys: &Keys,
+    at: u64,
+    name: &str,
+    mime: &str,
+    sha256: &str,
+    size: &str,
+    tx: &str,
+    gateways: &[&str],
+    tag_name: &str,
+) -> Event {
+    let mut arweave = vec!["arweave", tx];
+    arweave.extend(gateways);
+    let urls: Vec<String> = gateways.iter().map(|g| format!("{g}/{tx}")).collect();
+    let mut tags: Vec<Vec<&str>> = vec![
+        vec!["x", sha256],
+        vec!["m", mime],
+        vec!["size", size],
+        arweave,
+    ];
+    tags.extend(urls.iter().map(|url| vec!["url", url.as_str()]));
+    tags.push(vec!["version", tag_name]);
+    tags.push(vec!["name", name]);
+    let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+    event(keys, 3_063, at, "", &tags)
+}
+
+const BUNDLE_TX: &str = "Zk3q8vWm0N1xY5tA7rB9cD2eF4gH6iJ8kL0mN2oP4qR";
+const SUMS_TX: &str = "Ab9c1D3e5F7g9H1i3J5k7L9m1N3o5P7q9R1s3T5u7V9";
+const BUNDLE_SHA: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+const SUMS_SHA: &str = "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4";
+
+#[tokio::test]
+async fn a_release_shows_its_tag_commit_date_notes_files_and_clone_command() {
+    let running = running().await;
+    let relay = &running.relay;
+    let maintainer = Keys::generate();
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    let commit = "9f3a1c6e0d2b4a7c8e5f1b3d6a9c0e2f4b7d8a1c";
+    let bundle = file(
+        &maintainer,
+        1_790_000_000,
+        "proj-v1.2.0.bundle",
+        "application/x-git-bundle",
+        BUNDLE_SHA,
+        "482113",
+        BUNDLE_TX,
+        &["https://arweave.test"],
+        "v1.2.0",
+    );
+    let sums = file(
+        &maintainer,
+        1_790_000_001,
+        "SHA256SUMS",
+        "text/plain",
+        SUMS_SHA,
+        "212",
+        SUMS_TX,
+        &["https://arweave.test"],
+        "v1.2.0",
+    );
+    store(relay, &bundle).await;
+    store(relay, &sums).await;
+    store(
+        relay,
+        &release(
+            &maintainer,
+            &address,
+            "v1.2.0",
+            commit,
+            1_790_000_010,
+            "## Changes\n\n- Faster clones. <script>x</script>",
+            &[&["e", &bundle.id.to_hex()], &["e", &sums.id.to_hex()]],
+        ),
+    )
+    .await;
+
+    let base = format!("/repo/{}/proj", npub(&maintainer));
+    let (_, page) = get(relay, &format!("{base}/releases")).await;
+    // The tag, linking to the release's own anchor; the commit; the date.
+    assert!(page.contains("id=\"release-v1.2.0\""), "{page}");
+    assert!(
+        page.contains(&format!(
+            "<a href=\"{base}/releases#release-v1.2.0\">v1.2.0</a>"
+        )),
+        "{page}"
+    );
+    assert!(
+        page.contains(&format!(
+            "commit <a class=\"mono\" href=\"{base}/commit/{commit}\" title=\"{commit}\">9f3a1c6</a>"
+        )),
+        "{page}"
+    );
+    assert!(page.contains("<time title=\"Sep 21, 2026\">"), "{page}");
+    // The notes, as Markdown, with no markup of the writer's own.
+    assert!(page.contains("Faster clones."), "{page}");
+    assert!(page.contains(">Changes</h2>"), "{page}");
+    assert!(!page.contains("<script>x"), "{page}");
+    // Each file: its name, size and whole sha256, the bundle first as the
+    // release lists them.
+    let bundle_row = position(&page, &format!("data-asset=\"{}\"", bundle.id.to_hex()));
+    let sums_row = position(&page, &format!("data-asset=\"{}\"", sums.id.to_hex()));
+    assert!(bundle_row < sums_row);
+    assert!(page.contains("proj-v1.2.0.bundle"), "{page}");
+    assert!(page.contains("482.1 kB"), "{page}");
+    assert!(page.contains(BUNDLE_SHA), "{page}");
+    assert!(page.contains("SHA256SUMS"), "{page}");
+    assert!(page.contains("212 B"), "{page}");
+    assert!(page.contains(SUMS_SHA), "{page}");
+    // A link to the file on its gateway.
+    assert!(
+        page.contains(&format!("href=\"https://arweave.test/{BUNDLE_TX}\"")),
+        "{page}"
+    );
+    // The command that clones from the bundle.
+    assert!(
+        page.contains("<code class=\"copy-field\">git clone -b v1.2.0 proj-v1.2.0.bundle</code>"),
+        "{page}"
+    );
+    // Nothing is fetched by the relay, and a page with files may fetch them.
+    assert!(page.contains("This relay holds no files and fetches none"));
+}
+
+#[tokio::test]
+async fn a_release_of_a_tag_released_before_says_which_commit_it_replaced() {
+    let running = running().await;
+    let relay = &running.relay;
+    let maintainer = Keys::generate();
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    let (first, moved) = ("4d1c0e7b".repeat(5), "9f3a1c6e".repeat(5));
+    store(
+        relay,
+        &release(&maintainer, &address, "v1.0.0", &first, 100, "", &[]),
+    )
+    .await;
+    let base = format!("/repo/{}/proj", npub(&maintainer));
+    let (_, page) = get(relay, &format!("{base}/releases")).await;
+    assert!(!page.contains("re-released"), "a first release: {page}");
+
+    // The same git tag, released again after it moved.
+    store(
+        relay,
+        &release(
+            &maintainer,
+            &address,
+            "v1.0.0",
+            &moved,
+            200,
+            "",
+            &[&["previous", &first]],
+        ),
+    )
+    .await;
+    let (_, page) = get(relay, &format!("{base}/releases")).await;
+    assert_eq!(page.matches("data-release=\"v1.0.0\"").count(), 1, "{page}");
+    assert!(
+        page.contains(&format!(
+            "re-released: previously commit <a class=\"mono\" href=\"{base}/commit/{first}\" title=\"{first}\">4d1c0e7</a>"
+        )),
+        "{page}"
+    );
+    assert!(page.contains(&format!("{base}/commit/{moved}")), "{page}");
+}
+
+/// The value of the first `name="…"` attribute in `html`, unescaped.
+fn attribute(html: &str, name: &str) -> String {
+    html.split(&format!("{name}=\""))
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("the page has no {name}: {html}"))
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+#[tokio::test]
+async fn a_file_is_offered_from_its_own_gateways_then_the_operators() {
+    let assets = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(
+        assets.path().join("manifest.json"),
+        r#"{"ui-nip34-web.js":"boot.abc.js"}"#,
+    )
+    .expect("manifest");
+    std::fs::write(assets.path().join("boot.abc.js"), "//").expect("js");
+    let assets_dir = assets.path().to_string_lossy().into_owned();
+    let running = running_with(|name| match name {
+        "TOON_UI_ASSETS_DIR" => Some(assets_dir.clone()),
+        "TOON_UI_ARWEAVE_GATEWAYS" => {
+            Some("https://operator-gateway.test,https://second.test".to_owned())
+        }
+        _ => None,
+    })
+    .await;
+    let relay = &running.relay;
+    let maintainer = Keys::generate();
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    let bundle = file(
+        &maintainer,
+        100,
+        "proj-v1.bundle",
+        "application/x-git-bundle",
+        BUNDLE_SHA,
+        "482113",
+        BUNDLE_TX,
+        // The operator's second gateway is also the file's own: once, first.
+        &[
+            "https://second.test",
+            "https://own-gateway.test/",
+            "http://insecure.test",
+        ],
+        "v1",
+    );
+    store(relay, &bundle).await;
+    store(
+        relay,
+        &release(
+            &maintainer,
+            &address,
+            "v1",
+            &"a".repeat(40),
+            110,
+            "",
+            &[&["e", &bundle.id.to_hex()]],
+        ),
+    )
+    .await;
+
+    let response = relay
+        .read_router()
+        .oneshot(
+            Request::get(format!("/repo/{}/proj/releases", npub(&maintainer)))
+                .body(Body::empty())
+                .expect("a request"),
+        )
+        .await
+        .expect("infallible");
+    // The browser fetches the files, so the page may reach `https` anywhere.
+    assert_eq!(
+        response.headers()["content-security-policy"],
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https:; img-src 'self' https: blob:"
+    );
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let page = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(
+        page.contains("<script type=\"module\" src=\"/repo/assets/boot.abc.js\">"),
+        "{page}"
+    );
+    let expected = [
+        format!("https://second.test/{BUNDLE_TX}"),
+        format!("https://own-gateway.test/{BUNDLE_TX}"),
+        format!("https://operator-gateway.test/{BUNDLE_TX}"),
+    ];
+    // What the browser downloads and what it must hash to.
+    let download: serde_json::Value =
+        serde_json::from_str(&attribute(&page, "data-download")).expect("json");
+    assert_eq!(download["urls"], serde_json::json!(expected));
+    assert_eq!(download["sha256"], BUNDLE_SHA);
+    assert_eq!(download["size"], 482_113);
+    assert_eq!(download["name"], "proj-v1.bundle");
+    // The same places as links, in the same order.
+    let links: Vec<usize> = expected
+        .iter()
+        .map(|url| position(&page, &format!("<a href=\"{url}\"")))
+        .collect();
+    assert!(links.is_sorted(), "{page}");
+    assert!(!page.contains("insecure.test"), "{page}");
+    assert!(page.contains("checks its SHA-256"), "{page}");
+}
+
+#[tokio::test]
+async fn a_release_without_built_assets_only_links_to_its_gateways() {
+    let running = running().await;
+    let relay = &running.relay;
+    let maintainer = Keys::generate();
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    // A file name and a tag name a shell would read: the command quotes them.
+    let bundle = file(
+        &maintainer,
+        100,
+        "../my bundle; rm -rf ~.bundle",
+        "application/x-git-bundle",
+        BUNDLE_SHA,
+        "1",
+        BUNDLE_TX,
+        &["https://arweave.test"],
+        "v1$(id)",
+    );
+    store(relay, &bundle).await;
+    store(
+        relay,
+        &release(
+            &maintainer,
+            &address,
+            "v1$(id)",
+            &"a".repeat(40),
+            110,
+            "",
+            // The second file was never written: the release shows without it.
+            &[&["e", &bundle.id.to_hex()], &["e", &"0".repeat(64)]],
+        ),
+    )
+    .await;
+    let (status, page) = get(
+        relay,
+        &format!("/repo/{}/proj/releases", npub(&maintainer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!page.contains("data-download="), "{page}");
+    assert!(!page.contains("<script"), "{page}");
+    assert!(
+        page.contains(&format!("href=\"https://arweave.test/{BUNDLE_TX}\"")),
+        "{page}"
+    );
+    assert!(
+        page.contains(
+            "<code class=\"copy-field\">git clone -b &#39;v1$(id)&#39; &#39;my bundle; rm -rf ~.bundle&#39;</code>"
+        ),
+        "{page}"
+    );
+    assert_eq!(page.matches("data-asset=").count(), 1, "{page}");
+}

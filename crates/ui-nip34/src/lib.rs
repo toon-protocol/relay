@@ -22,6 +22,7 @@ pub mod lineage;
 mod markup;
 mod og;
 pub mod release;
+mod releases;
 pub mod repo;
 mod search;
 mod threads;
@@ -130,6 +131,7 @@ pub fn app(
         .route("/repo/{npub}/{d}/issues/{id}", get(threads::issue))
         .route("/repo/{npub}/{d}/pulls", get(threads::pulls))
         .route("/repo/{npub}/{d}/pulls/{id}", get(threads::pull))
+        .route("/repo/{npub}/{d}/releases", get(releases::page))
         .route("/repo/{npub}/{d}/environments", get(environments_page))
         .fallback(fallback)
         .with_state(Pages {

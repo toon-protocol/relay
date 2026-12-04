@@ -31,6 +31,7 @@ pub(crate) enum Tab {
     Issues,
     Pulls,
     Commits,
+    Releases,
     Environments,
 }
 
@@ -80,6 +81,12 @@ pub(crate) fn repo_header(
             "Commits",
             icon::COMMIT,
             format!("{base}/commits"),
+        ),
+        (
+            Tab::Releases,
+            "Releases",
+            icon::TAG,
+            crate::release::releases_path(&base),
         ),
     ]
     .into_iter()

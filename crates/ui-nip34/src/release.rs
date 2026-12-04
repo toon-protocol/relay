@@ -25,17 +25,50 @@ mod version;
 use std::collections::HashMap;
 
 use nostr::event::{Event, EventId, Kind};
-use nostr::filter::Filter;
+use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::PublicKey;
 use nostr::types::Timestamp;
-use relay_ui::chrome::{escape, https};
+use relay_ui::chrome::{ago, escape, https, percent_encode};
 use relay_ui::reading::{d_tag, every_tag_value, first_tag_value, supersedes};
 use relay_ui::{ReadOnlyStore, StoreError};
+
+use crate::repo::RepoAddress;
 
 /// NIP-82 software release (NIP-51's release artifact set kind).
 pub const RELEASE: u16 = 30_063;
 /// NIP-82 software asset: one file of a release.
 pub const ASSET: u16 = 3_063;
+
+/// The most releases of one repo a page reads.
+const REPO_LIMIT: usize = 500;
+
+/// The releases of the repo at `repo` (`docs/nips/nip-releases.md`), newest
+/// first: the kind 30063s its maintainer signed that name it in their `a`
+/// tag. The maintainer is the key that signed the repo's announcement, so a
+/// release from any other key is never one of them.
+pub async fn of_repo(store: &ReadOnlyStore, repo: &RepoAddress) -> Result<Vec<Release>, StoreError> {
+    let events = store
+        .query(
+            Filter::new()
+                .kind(Kind::from(RELEASE))
+                .author(*repo.owner())
+                .custom_tag(SingleLetterTag::LOWERCASE_A, repo.coordinate())
+                .limit(REPO_LIMIT),
+        )
+        .await?;
+    Ok(among(repo, events))
+}
+
+/// [`of_repo`] over `events`: the maintainer's releases of `repo` among
+/// them, the current one of each git tag, newest first by date as the NIP
+/// orders them (a tie by id). A pure function.
+pub fn among(repo: &RepoAddress, events: impl IntoIterator<Item = Event>) -> Vec<Release> {
+    let mut releases = Release::newest_of_each(events.into_iter().filter(|event| {
+        event.pubkey == *repo.owner() && RepoAddress::tagged(event, "a").first() == Some(repo)
+    }));
+    releases.sort_by(|a, b| (b.event.created_at, a.event.id).cmp(&(a.event.created_at, b.event.id)));
+    releases
+}
 
 /// The values of every tag called `name` that are not blank, in order.
 fn all_values<'a>(event: &'a Event, name: &str) -> Vec<&'a str> {
@@ -119,24 +152,368 @@ impl Release {
         ids
     }
 
+    /// The commit the git tag pointed at when it was released (`commit`).
+    pub fn commit(&self) -> Option<&str> {
+        first_tag_value(&self.event, "commit").and_then(commit_id)
+    }
+
+    /// The commit of the release this one replaced (`previous`): present on
+    /// a re-release of the same git tag, never on a first release.
+    pub fn previous(&self) -> Option<&str> {
+        first_tag_value(&self.event, "previous").and_then(commit_id)
+    }
+
+    /// The `id` of the release's element on the Releases tab.
+    pub fn anchor(&self) -> String {
+        format!("release-{}", self.version())
+    }
+
+    /// Where the release is on the Releases tab of the repo at `repo_path`
+    /// (`/repo/<npub>/<d>`): [`releases_path`], then `#` and [`Self::anchor`].
+    pub fn path(&self, repo_path: &str) -> String {
+        format!(
+            "{}#release-{}",
+            releases_path(repo_path),
+            percent_encode(self.version())
+        )
+    }
+
+    /// The notes as markup, or nothing when there are none.
+    fn notes(&self) -> String {
+        if self.event.content.trim().is_empty() {
+            return String::new();
+        }
+        format!(
+            "<div class=\"markdown\" data-notes>{}</div>",
+            ui_markdown::to_html(&ui_markdown::parse(
+                &self.event.content,
+                ui_markdown::absolute_only
+            ))
+        )
+    }
+
     /// The release as markup: its notes (Markdown, when it has any), then
     /// the table of its files among `files`. A commit a file says it was
     /// built from links to `<repo_path>/commit/<id>` when the page knows the
     /// repo's page. A pure function.
     pub fn render(&self, files: &Files, repo_path: Option<&str>) -> String {
-        let mut out = String::new();
-        if !self.event.content.trim().is_empty() {
-            out.push_str(&format!(
-                "<div class=\"markdown\" data-notes>{}</div>",
-                ui_markdown::to_html(&ui_markdown::parse(
-                    &self.event.content,
-                    ui_markdown::absolute_only
-                ))
-            ));
-        }
+        let mut out = self.notes();
         out.push_str(&files_table(&files.of(self), repo_path));
         out
     }
+
+    /// The release as the Releases tab of the repo at `repo_path` shows it
+    /// (`docs/nips/nip-releases.md`): its tag name, commit and date, then
+    /// "re-released: previously commit X" when it replaced an earlier release
+    /// of the same git tag, and its notes. One `<section>` whose `id` is
+    /// [`Self::anchor`]. A pure
+    /// function.
+    ///
+    /// Then come the command that clones from its bundle and its files among
+    /// `files`: each one's name, size, whole SHA-256 and where `downloads`
+    /// says to get it.
+    pub fn render_in_repo(
+        &self,
+        files: &Files,
+        repo_path: &str,
+        downloads: &Downloads<'_>,
+    ) -> String {
+        let version = escape(self.version());
+        let mut out = format!(
+            "<section class=\"box release\" id=\"{}\" data-release=\"{version}\">\
+             <div class=\"box-header\"><h2 class=\"section-title\"><a href=\"{}\">{version}</a></h2>\
+             <span class=\"muted small\">",
+            escape(&self.anchor()),
+            escape(&self.path(repo_path)),
+        );
+        if let Some(commit) = self.commit() {
+            out.push_str(&format!(
+                "commit {} &middot; ",
+                commit_link(repo_path, commit)
+            ));
+        }
+        out.push_str(&format!(
+            "released {}</span></div><div class=\"release-body\">",
+            ago(self.at())
+        ));
+        if let Some(previous) = self.previous() {
+            out.push_str(&format!(
+                "<p class=\"release-again\" data-rereleased>re-released: previously commit {}</p>",
+                commit_link(repo_path, previous)
+            ));
+        }
+        out.push_str(&self.notes());
+        let rows: Vec<Download<'_>> = files
+            .of(self)
+            .into_iter()
+            .map(|file| Download::of(file, self, downloads.gateways))
+            .collect();
+        if let Some(bundle) = rows.iter().find(|row| row.is_bundle()) {
+            out.push_str(&clone_command(self.version(), &bundle.name));
+        }
+        out.push_str(&downloads_table(&rows, downloads.checked));
+        out.push_str("</div></section>");
+        out
+    }
+
+    /// The `d` of the repo the release names in its `a` tag.
+    fn repo_d(&self) -> Option<String> {
+        RepoAddress::tagged(&self.event, "a")
+            .first()
+            .map(|repo| repo.d().to_owned())
+    }
+}
+
+/// The mime type of a release's bundle.
+const BUNDLE_MIME: &str = "application/x-git-bundle";
+
+/// Where the Releases tab offers a release's files from.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Downloads<'a> {
+    /// The reader's own Arweave gateways (`TOON_UI_ARWEAVE_GATEWAYS`), offered
+    /// after the ones a file names itself.
+    pub gateways: &'a [String],
+    /// Whether the page loads the browser half (`ui-nip34-web`), which
+    /// downloads a file and checks its SHA-256 before saving it. Without it
+    /// the page only links to the gateways.
+    pub checked: bool,
+}
+
+/// One file of a release, as the Releases tab offers it.
+struct Download<'a> {
+    file: &'a Event,
+    /// The name it is saved under.
+    name: String,
+    /// Its `x`, if that is a sha256: 64 hex digits, in lowercase.
+    sha256: Option<String>,
+    size: Option<u64>,
+    /// Where it is, in the order to try.
+    urls: Vec<String>,
+}
+
+impl<'a> Download<'a> {
+    /// `file` of `release`, offered from its own gateways and then the
+    /// reader's `gateways`. A pure function.
+    fn of(file: &'a Event, release: &Release, gateways: &[String]) -> Self {
+        let sha256 = first_tag_value(file, "x")
+            .map(|hash| hash.trim().to_ascii_lowercase())
+            .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        let is_bundle = first_tag_value(file, "m").map(str::trim) == Some(BUNDLE_MIME);
+        let name = first_tag_value(file, "name")
+            .and_then(file_name)
+            .or_else(|| {
+                // A bundle with no name is `<repo d>-<tag name>.bundle`.
+                let repo_d = release.repo_d().filter(|_| is_bundle)?;
+                file_name(&format!("{repo_d}-{}.bundle", release.version()))
+            })
+            .unwrap_or_else(|| match &sha256 {
+                Some(hash) => hash[..16].to_owned(),
+                None => file.id.to_hex()[..16].to_owned(),
+            });
+        Self {
+            file,
+            name,
+            sha256,
+            size: first_tag_value(file, "size").and_then(|size| size.trim().parse().ok()),
+            urls: sources(file, gateways),
+        }
+    }
+
+    fn mime(&self) -> &str {
+        first_tag_value(self.file, "m").map(str::trim).unwrap_or("")
+    }
+
+    fn is_bundle(&self) -> bool {
+        self.mime() == BUNDLE_MIME
+    }
+}
+
+/// `name` as a file is saved: what follows its last slash, without control
+/// characters, or nothing when that leaves no name. A pure function.
+fn file_name(name: &str) -> Option<String> {
+    let leaf: String = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let leaf = leaf.trim();
+    (!leaf.is_empty() && leaf != "." && leaf != "..").then(|| leaf.to_owned())
+}
+
+/// Where `file` is, in the order a reader tries (the NIP's "Gateways"):
+/// its Arweave transaction at each gateway its `arweave` tag names, then at
+/// each of the reader's `gateways`. A file with no `arweave` tag (NIP-82's
+/// own) is at its `url`s. Only `https` URLs, each once. A pure function.
+fn sources(file: &Event, gateways: &[String]) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut add = |url: String| {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    };
+    let arweave = file.tags.iter().find_map(|tag| match tag.as_slice() {
+        [name, tx, named @ ..] if name == "arweave" && is_transaction_id(tx) => Some((tx, named)),
+        _ => None,
+    });
+    match arweave {
+        Some((tx, named)) => {
+            let named = named.iter().map(String::as_str);
+            for gateway in named.chain(gateways.iter().map(String::as_str)) {
+                if let Some(gateway) = https(gateway) {
+                    add(format!("{}/{tx}", gateway.trim_end_matches('/')));
+                }
+            }
+        }
+        None => {
+            for url in all_values(file, "url").into_iter().filter_map(https) {
+                add(url.to_owned());
+            }
+        }
+    }
+    urls
+}
+
+/// An Arweave transaction id: base64url characters.
+fn is_transaction_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `word` as one word of a shell command: as it is when it holds only
+/// characters no shell reads, else in single quotes. A pure function.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._+@/:,=-".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The command that clones the git tag `tag_name` from the bundle saved as
+/// `bundle` (the NIP's `git clone -b <tag name> <bundle file>`), or nothing
+/// for a name git would read as an option. A pure function.
+fn clone_command(tag_name: &str, bundle: &str) -> String {
+    if tag_name.is_empty() || tag_name.starts_with('-') {
+        return String::new();
+    }
+    // A file name that starts with a dash is named by its path instead.
+    let file = if bundle.starts_with('-') {
+        format!("./{bundle}")
+    } else {
+        bundle.to_owned()
+    };
+    format!(
+        "<div class=\"release-clone\" data-clone><p class=\"muted small\">To clone this version, \
+         download <strong>{}</strong> below, then run:</p>\
+         <code class=\"copy-field\">git clone -b {} {}</code></div>",
+        escape(bundle),
+        escape(&shell_word(tag_name)),
+        escape(&shell_word(&file)),
+    )
+}
+
+/// The host of an `https` URL, as a link to it is labelled.
+fn host(url: &str) -> &str {
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+/// A release's files on the Releases tab: name and type, size, the whole
+/// SHA-256 and where to get it. With `checked`, a file that has a sha256
+/// and a source gets a Download button, which the browser half acts on: its
+/// `data-download` is what to fetch and what it must hash to.
+fn downloads_table(rows: &[Download<'_>], checked: bool) -> String {
+    if rows.is_empty() {
+        return "<p class=\"muted small\">This release names no file this relay holds.</p>"
+            .to_owned();
+    }
+    let mut out = String::from(
+        "<div class=\"box table-wrap\"><table class=\"data-table\" data-assets><thead><tr>\
+         <th>File</th><th>Size</th><th>SHA-256</th><th>Download</th></tr></thead><tbody>",
+    );
+    for row in rows {
+        let size = row.size.map(human_size).unwrap_or_else(|| "—".to_owned());
+        let hash = match &row.sha256 {
+            Some(hash) => format!("<code class=\"mono small hash\">{hash}</code>"),
+            None => "<span class=\"muted\">none</span>".to_owned(),
+        };
+        let mut get = String::new();
+        if let (true, Some(sha256), false) = (checked, &row.sha256, row.urls.is_empty()) {
+            let what = serde_json::json!({
+                "name": row.name,
+                "sha256": sha256,
+                "size": row.size,
+                "mime": row.mime(),
+                "urls": row.urls,
+            });
+            get.push_str(&format!(
+                "<button type=\"button\" class=\"btn\" data-download=\"{}\">Download</button> \
+                 <span class=\"small\" data-download-status role=\"status\"></span>",
+                escape(&what.to_string())
+            ));
+        }
+        if row.urls.is_empty() {
+            get.push_str("<span class=\"muted small\">No gateway named</span>");
+        } else {
+            let links: Vec<String> = row
+                .urls
+                .iter()
+                .map(|url| {
+                    format!(
+                        "<a href=\"{}\" rel=\"nofollow noopener noreferrer\">{}</a>",
+                        escape(url),
+                        escape(host(url))
+                    )
+                })
+                .collect();
+            get.push_str(&format!(
+                "<div class=\"muted small\" data-gateways>Gateways: {}</div>",
+                links.join(", ")
+            ));
+        }
+        out.push_str(&format!(
+            "<tr data-asset=\"{}\"><td><strong>{}</strong><div class=\"muted small mono\">{}</div></td>\
+             <td>{size}</td><td>{hash}</td><td>{get}</td></tr>",
+            row.file.id.to_hex(),
+            escape(&row.name),
+            escape(row.mime()),
+        ));
+    }
+    out.push_str("</tbody></table></div><p class=\"muted small\">");
+    out.push_str(if checked {
+        "Download fetches a file from its gateways in order and checks its SHA-256 against the \
+         maintainer's signed event before saving it. A gateway link is the same file with no check: \
+         compare its SHA-256 yourself. "
+    } else {
+        "Each file is pinned by the SHA-256 in the maintainer's signed event: compare a download \
+         against it. "
+    });
+    out.push_str("This relay holds no files and fetches none.</p>");
+    out
+}
+
+/// The Releases tab of the repo at `repo_path` (`/repo/<npub>/<d>`).
+pub fn releases_path(repo_path: &str) -> String {
+    format!("{repo_path}/releases")
+}
+
+/// A commit's first seven digits, linking to its page in the repo at
+/// `repo_path`, the whole id in its `title`.
+fn commit_link(repo_path: &str, commit: &str) -> String {
+    format!(
+        "<a class=\"mono\" href=\"{}/commit/{commit}\" title=\"{commit}\">{}</a>",
+        escape(repo_path),
+        &commit[..7]
+    )
 }
 
 /// Where a channel sorts: the draft's standard channels in its order, then
