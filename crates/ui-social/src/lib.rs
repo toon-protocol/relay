@@ -62,7 +62,6 @@ mod snippet;
 mod tips;
 mod topics;
 mod trending;
-mod version;
 mod viewer;
 
 use relay_ui::StoreError;

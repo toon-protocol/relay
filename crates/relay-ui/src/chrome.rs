@@ -183,6 +183,18 @@ pub fn percent_encode(text: &str) -> String {
     out
 }
 
+/// `url` if it is `https` with a host and holds nothing a URL should not.
+pub fn https(url: &str) -> Option<&str> {
+    let url = url.trim();
+    let rest = url.strip_prefix("https://")?;
+    (!rest.is_empty()
+        && !rest.starts_with('/')
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '<' || c == '>'))
+    .then_some(url)
+}
+
 /// A key's `npub`.
 pub fn npub(key: &PublicKey) -> String {
     let Ok(npub) = key.to_bech32();

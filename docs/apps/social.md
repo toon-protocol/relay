@@ -668,7 +668,7 @@ kinds, each one paid write:
   segments on `.`, `-`, `_`, and the draft's own example order
   (`1.0.0-dev < -alpha < -alpha.2 < -beta < -beta.2 < -rc1 < 1.0.0`), which
   ranks `dev < alpha < beta < rc/pre/preview` where plain SemVer would not
-  (`crates/ui-social/src/version.rs`).
+  (`crates/ui-nip34/src/release/version.rs`).
 - An asset row shows platform, MIME type, size, the SHA-256 shortened (full in
   its title) and the commit, linked to the `/repo` commit page when the app
   `a`-tags a repo. It links **Download** only for an `https` `url`;

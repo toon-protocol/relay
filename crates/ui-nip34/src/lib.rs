@@ -21,6 +21,7 @@ mod git;
 pub mod lineage;
 mod markup;
 mod og;
+pub mod release;
 pub mod repo;
 mod search;
 mod threads;

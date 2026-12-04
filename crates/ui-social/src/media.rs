@@ -82,17 +82,7 @@ impl Media {
     }
 }
 
-/// `url` if it is `https` with a host and holds nothing a URL should not.
-pub(crate) fn https(url: &str) -> Option<&str> {
-    let url = url.trim();
-    let rest = url.strip_prefix("https://")?;
-    (!rest.is_empty()
-        && !rest.starts_with('/')
-        && !url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '<' || c == '>'))
-    .then_some(url)
-}
+pub(crate) use relay_ui::chrome::https;
 
 /// The kind of media a URL's extension says it is.
 fn by_extension(url: &str) -> Option<MediaKind> {

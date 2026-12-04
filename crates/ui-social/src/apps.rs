@@ -7,11 +7,9 @@
 //! An app page shows what the app event says (icon, screenshots, name,
 //! summary, Markdown description, license, website, source), its releases
 //! (kind 30063 by the same author whose `i` is the app's `d`), grouped by
-//! channel `c`, the newest by version ([`crate::version`], Appendix D), and
-//! each release's assets (kind 3063, named by the release's `e` tags): their
-//! platform, type, size, SHA-256 and the commit they say they were built
-//! from. A download link appears only for an `https` URL; otherwise the file
-//! is fetched by its hash from Blossom, which this relay does not do.
+//! channel `c`, the newest by version, and each release's files (kind 3063,
+//! named by the release's `e` tags). Reading a release and drawing it with
+//! its files is [`ui_nip34::release`]'s, which the repo UI shares.
 //!
 //! Trust is social, as Zapstore has it: "who vouches" counts the distinct
 //! people who starred the app (a kind 7 `+` on its address) or put it in an
@@ -26,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use nostr::event::{Event, EventId, Kind};
+use nostr::event::{Event, Kind};
 use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::PublicKey;
 use nostr::nips::nip01::Coordinate;
@@ -35,13 +33,14 @@ use nostr::types::Timestamp;
 use relay_ui::ReadOnlyStore;
 use relay_ui::chrome::{Profiles, ago, escape, icon, name, npub, percent_encode, plain_name, svg};
 use relay_ui::reading::{self, d_tag, every_tag_value, first_tag_value, newest, supersedes};
-use ui_nip34::card::{Links, RepoCard, plural};
+use ui_nip34::card::{RepoCard, plural};
+use ui_nip34::release::{self, Files, Release, channels, on_channel, platform_label};
 use ui_nip34::repo::RepoAddress;
 
-use crate::kinds::{APP_SET, REACTION, SOFTWARE_APP, SOFTWARE_ASSET, SOFTWARE_RELEASE};
+use crate::kinds::{APP_SET, REACTION, SOFTWARE_APP, SOFTWARE_RELEASE};
 use crate::reports::{self, Targets};
 use crate::viewer::{self, as_key, as_query, param};
-use crate::{PREFIX, Pages, html, not_found, parse_pubkey, tips, version};
+use crate::{PREFIX, Pages, html, not_found, parse_pubkey, tips};
 
 /// The most apps, releases or sets one query reads.
 const LIMIT: usize = 500;
@@ -271,195 +270,15 @@ pub(crate) fn latest_apps(events: Vec<Event>) -> Vec<App> {
     apps
 }
 
-/// One release (kind 30063).
-#[derive(Debug, Clone)]
-pub(crate) struct Release {
-    event: Event,
-}
-
-impl Release {
-    /// The `version` tag, else what follows the `@` in the `d` tag.
-    pub(crate) fn version(&self) -> &str {
-        first_tag_value(&self.event, "version")
-            .map(str::trim)
-            .filter(|version| !version.is_empty())
-            .or_else(|| {
-                d_tag(&self.event)
-                    .rsplit_once('@')
-                    .map(|(_, version)| version)
-            })
-            .unwrap_or("")
-    }
-
-    /// The channel `c`, `main` when it is missing (the draft's default).
-    pub(crate) fn channel(&self) -> &str {
-        first_tag_value(&self.event, "c")
-            .map(str::trim)
-            .filter(|channel| !channel.is_empty())
-            .unwrap_or("main")
-    }
-
-    /// The release date: the event's `created_at`, as the draft requires.
-    pub(crate) fn at(&self) -> Timestamp {
-        self.event.created_at
-    }
-
-    /// The assets the release names, in its order.
-    fn asset_ids(&self) -> Vec<EventId> {
-        let mut ids: Vec<EventId> = Vec::new();
-        for value in all_values(&self.event, "e") {
-            if let Ok(id) = EventId::from_hex(value)
-                && !ids.contains(&id)
-            {
-                ids.push(id);
-            }
-        }
-        ids
-    }
-}
-
 /// The releases of `app` among `events`: kind 30063 by the app's author
 /// whose `i` is the app's `d`, the newest event of each `d`. A pure
 /// function.
 pub(crate) fn releases_of(app: &Address, events: Vec<Event>) -> Vec<Release> {
-    let mut held: HashMap<String, Event> = HashMap::new();
-    for event in events {
-        if event.kind != Kind::from(SOFTWARE_RELEASE)
-            || event.pubkey != *app.author()
-            || first_tag_value(&event, "i") != Some(app.d())
-        {
-            continue;
-        }
-        let d = d_tag(&event).to_owned();
-        match held.get(&d) {
-            Some(current) if !supersedes(&event, current) => {}
-            _ => {
-                held.insert(d, event);
-            }
-        }
-    }
-    held.into_values().map(|event| Release { event }).collect()
-}
-
-/// Where a channel sorts: the draft's standard channels in its order, then
-/// the rest by name.
-fn channel_rank(channel: &str) -> (u8, String) {
-    let rank = match channel {
-        "main" => 0,
-        "beta" => 1,
-        "nightly" => 2,
-        "dev" => 3,
-        _ => 4,
-    };
-    (rank, channel.to_owned())
-}
-
-/// The channels among `releases`, in [`channel_rank`] order. A pure
-/// function.
-pub(crate) fn channels(releases: &[Release]) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    for release in releases {
-        if !found.iter().any(|held| held == release.channel()) {
-            found.push(release.channel().to_owned());
-        }
-    }
-    found.sort_by_key(|channel| channel_rank(channel));
-    found
-}
-
-/// The releases on `channel`, newest version first (a tie by date, then
-/// by id). A pure function.
-pub(crate) fn on_channel<'a>(releases: &'a [Release], channel: &str) -> Vec<&'a Release> {
-    let mut found: Vec<&Release> = releases
-        .iter()
-        .filter(|release| release.channel() == channel)
-        .collect();
-    found.sort_by(|a, b| {
-        version::compare(b.version(), a.version())
-            .then_with(|| b.event.created_at.cmp(&a.event.created_at))
-            .then_with(|| a.event.id.cmp(&b.event.id))
-    });
-    found
-}
-
-/// The release a reader means by "latest": the newest on `main`, else on
-/// the first channel there is.
-pub(crate) fn latest_release(releases: &[Release]) -> Option<&Release> {
-    let channel = channels(releases).into_iter().next()?;
-    on_channel(releases, &channel).into_iter().next()
-}
-
-/// A size in bytes as people read it, in decimal units. A pure function.
-pub(crate) fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["kB", "MB", "GB", "TB"];
-    if bytes < 1_000 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64;
-    let mut unit = "B";
-    for next in UNITS {
-        if value < 1_000.0 {
-            break;
-        }
-        value /= 1_000.0;
-        unit = next;
-    }
-    format!("{value:.1} {unit}")
-}
-
-/// A hash shortened as `3f9a…c21e`, if it is hex. A pure function.
-pub(crate) fn short_hash(hash: &str) -> Option<String> {
-    (hash.len() >= 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| format!("{}…{}", &hash[..4], &hash[hash.len() - 4..]))
-}
-
-/// The platform a MIME type implies (Appendix C of the draft).
-fn mime_platform(mime: &str) -> Option<&'static str> {
-    Some(match mime {
-        "application/vnd.android.package-archive" => "Android",
-        "application/vnd.apple.ipa" => "iOS",
-        "application/x-apple-diskimage"
-        | "application/vnd.apple.installer+xml"
-        | "application/x-mach-binary" => "macOS",
-        "application/x-msi" | "application/vnd.microsoft.portable-executable" => "Windows",
-        "application/vnd.appimage" | "application/x-executable" => "Linux",
-        "application/vnd.flatpak" => "Linux (Flatpak)",
-        "application/vnd.oci.image.manifest.v1+json" => "OCI container",
-        "application/vsix" => "VS Code",
-        "application/x-chrome-extension" => "Chrome",
-        "application/x-xpinstall" => "Firefox",
-        "application/wasm" => "Browser / WASI",
-        "application/webbundle" => "Browser (PWA)",
-        _ => return None,
-    })
-}
-
-/// A platform identifier (Appendix A) as `OS architecture`. A pure function.
-pub(crate) fn platform_label(id: &str) -> String {
-    let (os, arch) = id.split_once('-').unwrap_or((id, ""));
-    let os = match os {
-        "android" => "Android",
-        "darwin" => "macOS",
-        "linux" => "Linux",
-        "windows" => "Windows",
-        "ios" => "iOS",
-        "freebsd" => "FreeBSD",
-        "wasm32" | "wasm64" => return format!("WebAssembly {}", &os[4..]),
-        "wasi" => "WASI",
-        other => other,
-    };
-    if arch.is_empty() {
-        os.to_owned()
-    } else {
-        format!("{os} {arch}")
-    }
-}
-
-/// A commit id a `commit` tag may hold: 40 or 64 hex.
-fn commit_id(value: &str) -> Option<&str> {
-    let value = value.trim();
-    (matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then_some(value)
+    Release::newest_of_each(events.into_iter().filter(|event| {
+        event.kind == Kind::from(SOFTWARE_RELEASE)
+            && event.pubkey == *app.author()
+            && first_tag_value(event, "i") == Some(app.d())
+    }))
 }
 
 /// Whether `event` stars the app at `coordinate`: a kind 7 whose content
@@ -525,23 +344,6 @@ async fn load_releases(store: &ReadOnlyStore, app: &Address) -> Result<Vec<Relea
         )
         .await?;
     Ok(releases_of(app, events))
-}
-
-/// The assets with `ids`, by id.
-async fn load_assets(
-    store: &ReadOnlyStore,
-    ids: Vec<EventId>,
-) -> Result<HashMap<EventId, Event>, StoreError> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    Ok(store
-        .query(Filter::new().kind(Kind::from(SOFTWARE_ASSET)).ids(ids))
-        .await?
-        .into_iter()
-        .filter(|event| event.kind == Kind::from(SOFTWARE_ASSET))
-        .map(|event| (event.id, event))
-        .collect())
 }
 
 /// The stars and set entries that may vouch for the apps at `coordinates`.
@@ -624,36 +426,24 @@ pub(crate) async fn add_targets(
     targets: &mut Targets,
 ) -> Result<(), StoreError> {
     let releases = load_releases(store, app.address()).await?;
-    let assets = load_assets(
-        store,
-        releases.iter().flat_map(Release::asset_ids).collect(),
-    )
-    .await?;
-    add_known_targets(app, &releases, &assets, targets);
+    let files = Files::load(store, &releases).await?;
+    add_known_targets(app, &releases, &files, targets);
     Ok(())
 }
 
 /// [`add_targets`] for what is already loaded. A pure function.
-fn add_known_targets(
-    app: &App,
-    releases: &[Release],
-    assets: &HashMap<EventId, Event>,
-    targets: &mut Targets,
-) {
+fn add_known_targets(app: &App, releases: &[Release], files: &Files, targets: &mut Targets) {
     targets.address(
         app.address().coordinate(),
         format!("the app {}", app.name()),
     );
     for release in releases {
         let label = format!("{} release {}", app.name(), release.version());
-        if let Some(address) = Address::of(&release.event) {
+        if let Some(address) = Address::of(release.event()) {
             targets.address(address.coordinate(), label.clone());
         }
-        targets.event(release.event.id, label);
-        for id in release.asset_ids() {
-            let Some(asset) = assets.get(&id) else {
-                continue;
-            };
+        targets.event(release.event().id, label);
+        for asset in files.of(release) {
             let label = format!("a {} {} asset", app.name(), release.version());
             targets.event(asset.id, label.clone());
             if let Some(hash) = first_tag_value(asset, "x") {
@@ -673,7 +463,7 @@ pub(crate) async fn repo_sidebar(
     let mut rows = String::new();
     for app in apps.iter().take(3) {
         let releases = load_releases(store, app.address()).await?;
-        let Some(release) = latest_release(&releases) else {
+        let Some(release) = release::latest(&releases) else {
             continue;
         };
         rows.push_str(&format!(
@@ -959,13 +749,7 @@ async fn app_page(pages: &Pages, address: &Address, query: Option<&str>) -> Resp
     };
     let viewer = as_key(query);
     let releases = relay_ui::stored!(load_releases(store, address).await);
-    let assets = relay_ui::stored!(
-        load_assets(
-            store,
-            releases.iter().flat_map(Release::asset_ids).collect(),
-        )
-        .await
-    );
+    let files = relay_ui::stored!(Files::load(store, &releases).await);
     let all_channels = channels(&releases);
     let channel = param(query, "channel")
         .filter(|wanted| all_channels.contains(wanted))
@@ -994,7 +778,7 @@ async fn app_page(pages: &Pages, address: &Address, query: Option<&str>) -> Resp
         .filter(|event| lists(event, &coordinate))
         .collect();
     let mut targets = Targets::default();
-    add_known_targets(&app, &releases, &assets, &mut targets);
+    add_known_targets(&app, &releases, &files, &mut targets);
     let found_reports = relay_ui::stored!(reports::load(store, &targets).await);
 
     let mut keys: Vec<PublicKey> = vec![*address.author()];
@@ -1109,9 +893,10 @@ async fn app_page(pages: &Pages, address: &Address, query: Option<&str>) -> Resp
         &all_channels,
         channel.as_deref(),
         &shown,
-        &assets,
-        card.as_ref().map(RepoCard::address),
-        &links,
+        &files,
+        card.as_ref()
+            .and_then(|card| links.repo_path(card.address()))
+            .as_deref(),
         &lens,
     ));
     if let Some(card) = &card {
@@ -1151,7 +936,7 @@ async fn app_page(pages: &Pages, address: &Address, query: Option<&str>) -> Resp
         "<p class=\"muted small\">Curated sets of apps (NIP-51 kind 30267), Zapstore's \
          stacks.</p></div>",
     );
-    body.push_str(&details_card(&app, &shown, &assets));
+    body.push_str(&details_card(&app, &shown, &files));
     body.push_str(&tips::split_card(&app.event, names, "the publisher"));
     body.push_str(&format!(
         "<div class=\"side-card\"><h2>Read as</h2>{}<p class=\"muted small\">Count only the people a \
@@ -1171,15 +956,13 @@ async fn app_page(pages: &Pages, address: &Address, query: Option<&str>) -> Resp
 
 /// The release part of an app page: the channel links, the shown
 /// channel's newest release with its notes and files, and the older ones.
-#[allow(clippy::too_many_arguments)]
 fn release_section(
     app: &App,
     all_channels: &[String],
     channel: Option<&str>,
     shown: &[&Release],
-    assets: &HashMap<EventId, Event>,
-    repo: Option<&RepoAddress>,
-    links: &Links,
+    files: &Files,
+    repo_path: Option<&str>,
     lens: &str,
 ) -> String {
     let Some((release, older)) = shown.split_first() else {
@@ -1216,16 +999,7 @@ fn release_section(
         escape(release.channel()),
         ago(release.at())
     ));
-    if !release.event.content.trim().is_empty() {
-        out.push_str(&format!(
-            "<div class=\"markdown\" data-notes>{}</div>",
-            ui_markdown::to_html(&ui_markdown::parse(
-                &release.event.content,
-                ui_markdown::absolute_only
-            ))
-        ));
-    }
-    out.push_str(&assets_table(release, assets, repo, links));
+    out.push_str(&release.render(files, repo_path));
     if !older.is_empty() {
         out.push_str("<details class=\"older\"><summary>Earlier releases on this channel</summary><ul class=\"plain\">");
         for each in older.iter().take(20) {
@@ -1237,104 +1011,6 @@ fn release_section(
         }
         out.push_str("</ul></details>");
     }
-    out
-}
-
-/// A release's files: platform, type, size, hash, commit and where to get
-/// it.
-fn assets_table(
-    release: &Release,
-    assets: &HashMap<EventId, Event>,
-    repo: Option<&RepoAddress>,
-    links: &Links,
-) -> String {
-    let rows: Vec<&Event> = release
-        .asset_ids()
-        .iter()
-        .filter_map(|id| assets.get(id))
-        .collect();
-    if rows.is_empty() {
-        return "<p class=\"muted small\">This release names no file this relay holds.</p>"
-            .to_owned();
-    }
-    let commit_base = repo.and_then(|repo| links.repo_path(repo));
-    let mut out = String::from(
-        "<div class=\"box table-wrap\"><table class=\"data-table\" data-assets><thead><tr>\
-         <th>Platform</th><th>Format</th><th>Size</th><th>SHA-256</th><th>Built from</th><th>Get it</th>\
-         </tr></thead><tbody>",
-    );
-    for asset in rows {
-        let mime = first_tag_value(asset, "m").map(str::trim).unwrap_or("");
-        let platforms = all_values(asset, "f");
-        let mut platform = if platforms.is_empty() {
-            format!(
-                "<strong>{}</strong>",
-                escape(mime_platform(mime).unwrap_or("Any"))
-            )
-        } else {
-            platforms
-                .iter()
-                .map(|id| {
-                    format!(
-                        "<strong title=\"{}\">{}</strong>",
-                        escape(id),
-                        escape(&platform_label(id))
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("<br>")
-        };
-        if let Some(variant) = first_tag_value(asset, "variant") {
-            platform.push_str(&format!(
-                " <span class=\"muted small\">{}</span>",
-                escape(variant)
-            ));
-        }
-        let size = first_tag_value(asset, "size")
-            .and_then(|size| size.trim().parse::<u64>().ok())
-            .map(human_size)
-            .unwrap_or_else(|| "—".to_owned());
-        let hash = first_tag_value(asset, "x").map(str::trim).unwrap_or("");
-        let hash_html = match short_hash(hash) {
-            Some(short) => format!(
-                "<span class=\"mono\" title=\"{}\">{short}</span>",
-                escape(hash)
-            ),
-            None => "<span class=\"muted\">none</span>".to_owned(),
-        };
-        let commit_html = match first_tag_value(asset, "commit").and_then(commit_id) {
-            Some(commit) => match &commit_base {
-                Some(base) => format!(
-                    "<a class=\"mono\" href=\"{}/commit/{commit}\" title=\"{commit}\">{}</a>",
-                    escape(base),
-                    &commit[..7]
-                ),
-                None => format!(
-                    "<span class=\"mono\" title=\"{commit}\">{}</span>",
-                    &commit[..7]
-                ),
-            },
-            None => "<span class=\"muted\">—</span>".to_owned(),
-        };
-        let get = match first_tag_value(asset, "url").and_then(https) {
-            Some(url) => format!(
-                "<a href=\"{}\" rel=\"nofollow noopener noreferrer\">Download</a>",
-                escape(url)
-            ),
-            None => "<span class=\"muted small\">Fetch by hash from Blossom</span>".to_owned(),
-        };
-        out.push_str(&format!(
-            "<tr data-asset=\"{}\"><td>{platform}</td><td class=\"mono small\">{}</td><td>{size}</td>\
-             <td>{hash_html}</td><td>{commit_html}</td><td>{get}</td></tr>",
-            asset.id.to_hex(),
-            escape(mime),
-        ));
-    }
-    out.push_str(
-        "</tbody></table></div><p class=\"muted small\">Each file is pinned by its SHA-256. A file \
-         without an <code>https</code> URL is fetched by that hash from a Blossom server; this relay \
-         holds no files and fetches none. \"Built from\" is the commit the asset says it came from.</p>",
-    );
     out
 }
 
@@ -1408,7 +1084,7 @@ fn vouch_card(
 
 /// The app's facts: website, source, license, platforms, the NIPs its
 /// files say they support, and where the listing comes from.
-fn details_card(app: &App, shown: &[&Release], assets: &HashMap<EventId, Event>) -> String {
+fn details_card(app: &App, shown: &[&Release], files: &Files) -> String {
     let mut out = String::from("<div class=\"side-card\"><h2>Details</h2><ul class=\"facts\">");
     if let Some(url) = app.website() {
         out.push_str(&format!(
@@ -1447,12 +1123,8 @@ fn details_card(app: &App, shown: &[&Release], assets: &HashMap<EventId, Event>)
     }
     let mut nips: Vec<&str> = Vec::new();
     if let Some(release) = shown.first() {
-        for id in release.asset_ids() {
-            for nip in assets
-                .get(&id)
-                .map(|asset| all_values(asset, "supported_nip"))
-                .unwrap_or_default()
-            {
+        for file in files.of(release) {
+            for nip in all_values(file, "supported_nip") {
                 if !nips.contains(&nip) {
                     nips.push(nip);
                 }
@@ -1634,7 +1306,7 @@ mod tests {
             .map(|release| release.version())
             .collect();
         assert_eq!(main, ["v1.2.0", "1.1.9"]);
-        assert_eq!(latest_release(&releases).unwrap().version(), "v1.2.0");
+        assert_eq!(release::latest(&releases).unwrap().version(), "v1.2.0");
     }
 
     #[test]
@@ -1687,26 +1359,6 @@ mod tests {
             vouchers(&events, &coordinate, Some(&follows)),
             vec![(curator.public_key(), Timestamp::from(3))]
         );
-    }
-
-    #[test]
-    fn sizes_hashes_and_platforms_read_as_people_say_them() {
-        assert_eq!(human_size(999), "999 B");
-        assert_eq!(human_size(8_100_000), "8.1 MB");
-        assert_eq!(human_size(1_300_000), "1.3 MB");
-        assert_eq!(human_size(14_600_000_000), "14.6 GB");
-        let hash = format!("3f9a{}c21e", "0".repeat(56));
-        assert_eq!(short_hash(&hash).as_deref(), Some("3f9a…c21e"));
-        assert_eq!(short_hash("not-hex-at-all!"), None);
-        assert_eq!(platform_label("linux-x86_64"), "Linux x86_64");
-        assert_eq!(platform_label("darwin-arm64"), "macOS arm64");
-        assert_eq!(platform_label("wasm32"), "WebAssembly 32");
-        assert_eq!(
-            mime_platform("application/vnd.android.package-archive"),
-            Some("Android")
-        );
-        assert_eq!(commit_id(&"a".repeat(40)), Some("a".repeat(40).as_str()));
-        assert_eq!(commit_id("a1b2c3d"), None);
     }
 
     #[test]

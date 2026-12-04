@@ -1,6 +1,6 @@
 //! Version order for NIP-82 releases (Appendix D of the draft,
-//! nostr-protocol/nips#1336): which of two `version` tags is newer, so an
-//! app page shows a channel's newest release by version, not by date.
+//! nostr-protocol/nips#1336): which of two `version` tags is newer, so a
+//! page shows a channel's newest release by version, not by date.
 //!
 //! The draft asks for SemVer precedence where a version is SemVer and gives
 //! fallback rules otherwise, then lists one sort order as its example:
@@ -85,7 +85,7 @@ fn compare_segments(a: &Segment<'_>, b: &Segment<'_>) -> Ordering {
 
 /// How version `a` compares with version `b`, by the module's rules.
 /// `Ordering::Greater` means `a` is newer. A pure function.
-pub(crate) fn compare(a: &str, b: &str) -> Ordering {
+pub(super) fn compare(a: &str, b: &str) -> Ordering {
     let (a, b) = (segments(a), segments(b));
     let mut in_pre_release = false;
     for (x, y) in a.iter().zip(&b) {
