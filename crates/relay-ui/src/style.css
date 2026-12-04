@@ -890,3 +890,13 @@ mark { background: var(--brand-soft); color: inherit; border-radius: 2px; paddin
 
 /* A NIP-24 banner is usually 3:1; a fixed strip would cut most of it off. */
 .profile-banner:not(.empty) { height: auto; aspect-ratio: 3 / 1; }
+
+/* A release on a repo's Releases tab (#385). */
+.release + .release, .release + p { margin-top: 16px; }
+.release > .box-header { justify-content: space-between; }
+.release-body { padding: 16px; }
+.release-body > * + * { margin-top: 16px; }
+.release-again { margin: 0; padding: 8px 12px; border: 1px solid var(--attention); border-radius: var(--radius); font-size: 13px; }
+.release-clone > * + * { margin-top: 6px; }
+.release-clone p { margin: 0; }
+.hash { overflow-wrap: anywhere; }

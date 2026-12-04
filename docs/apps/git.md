@@ -260,6 +260,32 @@ zlib-compressed loose object. A missing, oversized or mismatched object shows
 "this object is no longer held" in its place and the rest of the page still
 renders. The browser's HTTP cache does the caching.
 
+**Releases.** `/repo/<npub>/<d>/releases` is the repository's Releases tab:
+every release its maintainer made of it
+([`../nips/nip-releases.md`](../nips/nip-releases.md)), newest first by date.
+The releases are the kind `30063` events signed by the key that signed the
+`30617` whose `a` tag is the repository's address; one from any other key is
+not listed. Each release has the element id `release-<tag name>`, so
+`/repo/<npub>/<d>/releases#release-v1.2.0` links to one. It shows:
+
+- the tag name, the commit and the date, then the release notes;
+- "re-released: previously commit X" when the event has a `previous` tag;
+- `git clone -b <tag name> <bundle file>`, the command that clones from the
+  bundle once it is downloaded;
+- each file's name, size and whole sha256, and a link to it on each gateway:
+  the gateways the file's own `arweave` tag names, in order, then the
+  operator's `TOON_UI_ARWEAVE_GATEWAYS`. Only `https` URLs are listed.
+
+The relay fetches no file. Each file has a Download button, which the page's
+script acts on: it asks the gateways in that order, hashes the bytes as they
+arrive, and saves the first answer whose sha256 is the one in the signed
+`3063`. A gateway that answers with other bytes, or more than the signed
+`size`, is passed over. When none serves the signed file the page says
+"SHA-256 mismatch: no gateway served the file the maintainer signed. Nothing
+was saved." (or that no gateway could be reached). A file is at most 100 MiB,
+the cap on a whole release. A gateway link itself is a plain download with
+no check. A relay with no built assets shows the links and no button.
+
 **Link previews.** A repository's home carries Open Graph and X card tags,
 so a `/repo` link posted elsewhere unfurls into a card: `owner / name`, the
 announcement's `description`, and a 1200×630 PNG the relay draws from its

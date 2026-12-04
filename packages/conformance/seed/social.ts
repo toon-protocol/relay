@@ -11,7 +11,10 @@
 // fixture (suite/harness/devlog-fixture.ts): a series of articles with
 // highlights, comments and an embedded snippet; then an app listing with
 // releases, bounties, a goal, reports and a mute list
-// (suite/harness/social-apps-fixture.ts).
+// (suite/harness/social-apps-fixture.ts); then three releases of tidepool
+// for its Releases tab (suite/harness/releases-fixture.ts), whose files name
+// RELEASE_GATEWAYS (comma-separated, default arweave.net and ar-io.net) and
+// are not really there.
 //
 //   WRITE_URL=http://127.0.0.1:3100 READ_URL=http://127.0.0.1:7100 \
 //     pnpm exec tsx packages/conformance/seed/social.ts
@@ -34,6 +37,7 @@ import { lineageFixture } from '../suite/harness/lineage-fixture.js';
 import { devlogFixture } from '../suite/harness/devlog-fixture.js';
 import { socialEventsFixture } from '../suite/harness/social-events-fixture.js';
 import { socialAppsFixture } from '../suite/harness/social-apps-fixture.js';
+import { releasesFixture } from '../suite/harness/releases-fixture.js';
 
 const writeUrl = process.env['WRITE_URL'] ?? 'http://127.0.0.1:3100';
 const readUrl = process.env['READ_URL'] ?? 'http://127.0.0.1:7100';
@@ -53,6 +57,12 @@ const devlog = devlogFixture(fixture, now, relayHost);
 const eventsFixture = socialEventsFixture(now, fixture);
 // An app listing with releases, bounties, a goal, reports and a mute list.
 const apps = socialAppsFixture(fixture, now);
+// Releases of tidepool, linked straight to the repo.
+const releases = releasesFixture(
+  fixture,
+  now,
+  process.env['RELEASE_GATEWAYS']?.split(',').filter(Boolean)
+);
 const events = [
   ...fixture.events,
   ...trending.events,
@@ -61,6 +71,7 @@ const events = [
   ...devlog.events,
   ...eventsFixture.events,
   ...apps.events,
+  ...releases.events,
 ];
 let stored = 0;
 for (const event of events) {
@@ -89,6 +100,7 @@ console.log(
 console.log(`ship post:     ${readUrl}/social/e/${fixture.named.ship.id}`);
 console.log(`app launch:    ${readUrl}/social/e/${fixture.named.app.id}`);
 console.log(`on /repo:      ${readUrl}/repo/${fixture.npubs.maya}/tidepool`);
+console.log(`releases:      ${readUrl}${releases.releasesPath}`);
 console.log(`trending:      ${readUrl}/social/trending`);
 console.log(
   `weighted:      ${readUrl}/social/trending?window=month&as=${trending.npubs.quinn}`

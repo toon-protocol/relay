@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::download::Stream;
 use crate::{Error, Fetch};
 
 /// A table of URL to bytes; anything else fails.
@@ -16,5 +17,21 @@ impl Fetch for Table {
             return Err(Error::Oversized);
         }
         Ok(bytes.clone())
+    }
+}
+
+impl Stream for Table {
+    type Body = Vec<u8>;
+
+    /// The body in small chunks, as a network hands it over.
+    async fn get(
+        &self,
+        url: &str,
+        limit: u64,
+        seen: &mut dyn FnMut(&[u8]),
+    ) -> Result<Vec<u8>, Error> {
+        let bytes = Fetch::get(self, url, limit).await?;
+        bytes.chunks(4).for_each(seen);
+        Ok(bytes)
     }
 }

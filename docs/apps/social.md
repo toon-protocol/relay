@@ -680,8 +680,12 @@ kinds, each one paid write:
   put it in a NIP-51 app set (kind 30267). With `?as=`, only the people that
   key follows. The card says whether the signer also keeps the linked repo
   (ADR 0002's authorized authors).
-- A repo's page shows **Latest release** when an authorized author's app
-  `a`-tags it.
+- A repo's page shows **Latest release** when its maintainer released it
+  (a `30063` that `a`-tags the repo,
+  [`../nips/nip-releases.md`](../nips/nip-releases.md)): the newest by date,
+  linking to it on the repo's Releases tab. It also shows the newest release
+  of each app an authorized author publishes for the repo (a `32267` that
+  `a`-tags it).
 
 ### Bounties and goals
 
@@ -819,3 +823,10 @@ The seed also loads `suite/harness/social-apps-fixture.ts`: tidepool as an
 app with releases and files, an app set, bounties, a goal, reports and a mute
 list. `ui-social-apps.test.ts` seeds the same; open the printed `read as`,
 `reports` and `muted feed` links to see the `?as=` lens at work.
+
+Last it loads `suite/harness/releases-fixture.ts`: three releases of
+tidepool, one of them released again, for the `releases` link it prints.
+`ui-repo-releases.test.ts` seeds the same and downloads the files in a
+browser from stub gateways; the seed's files name real gateways that do not
+hold them, so there a Download ends in "SHA-256 mismatch" or "No gateway
+could be reached".

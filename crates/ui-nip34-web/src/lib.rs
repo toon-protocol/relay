@@ -7,18 +7,28 @@
 //! missing, oversized or mismatched one shows "this object is no longer held"
 //! in its place and the rest of the page still renders.
 //!
-//! Everything but [`browser`] and [`dom`] is plain Rust over a [`Fetch`]
-//! trait, so `cargo test` covers it natively.
+//! On the Releases tab (#385) it also downloads a release's file when its
+//! button is clicked, checks its sha256 against the one the page carries
+//! from the maintainer's signed event, and saves it only if they match
+//! ([`download`]).
+//!
+//! Everything but [`browser`], [`dom`] and [`saving`] is plain Rust over the
+//! [`Fetch`] and [`Stream`] traits, so `cargo test` covers it natively.
 
 mod browser;
 mod dom;
+mod download;
 mod history;
 mod layout;
 mod object;
+mod saving;
 #[cfg(test)]
 mod testing;
 mod view;
 
+pub use download::{
+    MAX_FILE, MISMATCH, Refused, ReleaseFile, Stream, UNREACHABLE, VERIFIED, download,
+};
 pub use history::{
     Body, CommitLink, CommitView, FileView, Files, HISTORY_ENDS, Log, LogRow, PAGE_SIZE,
 };
@@ -28,13 +38,15 @@ pub use view::{Content, Document, Head, Listing, Markdown, Readme, Row, build};
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
-/// Runs when the module is instantiated: renders the page's `#git` element
-/// from its `data-git` layout, and does nothing on a page without one.
+/// Runs when the module is instantiated: makes the page's release Download
+/// buttons work, and renders its `#git` element from its `data-git` layout.
+/// It does nothing on a page with neither.
 #[wasm_bindgen(start)]
 pub fn start() {
     let Some(document) = web_sys::window().and_then(|window| window.document()) else {
         return;
     };
+    saving::wire(&document);
     let Some(root) = document.get_element_by_id("git") else {
         return;
     };

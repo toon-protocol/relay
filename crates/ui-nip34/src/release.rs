@@ -16,6 +16,11 @@
 //! newest release on a channel is the highest version (`version`, the
 //! draft's Appendix D), not the latest date.
 //!
+//! A release may also be linked straight to its repo by `a`
+//! (`docs/nips/nip-releases.md`): [`of_repo`] finds those, and
+//! [`Release::render_in_repo`] draws one for the repo's Releases tab, with
+//! its files on Arweave gateways ([`Downloads`]).
+//!
 //! This module lives in the repo UI's crate because a release is a release
 //! of a repo, and the social UI already depends on this crate, so both read
 //! it from here and neither depends on the other's pages.
@@ -46,7 +51,10 @@ const REPO_LIMIT: usize = 500;
 /// first: the kind 30063s its maintainer signed that name it in their `a`
 /// tag. The maintainer is the key that signed the repo's announcement, so a
 /// release from any other key is never one of them.
-pub async fn of_repo(store: &ReadOnlyStore, repo: &RepoAddress) -> Result<Vec<Release>, StoreError> {
+pub async fn of_repo(
+    store: &ReadOnlyStore,
+    repo: &RepoAddress,
+) -> Result<Vec<Release>, StoreError> {
     let events = store
         .query(
             Filter::new()
@@ -66,7 +74,8 @@ pub fn among(repo: &RepoAddress, events: impl IntoIterator<Item = Event>) -> Vec
     let mut releases = Release::newest_of_each(events.into_iter().filter(|event| {
         event.pubkey == *repo.owner() && RepoAddress::tagged(event, "a").first() == Some(repo)
     }));
-    releases.sort_by(|a, b| (b.event.created_at, a.event.id).cmp(&(a.event.created_at, b.event.id)));
+    releases
+        .sort_by(|a, b| (b.event.created_at, a.event.id).cmp(&(a.event.created_at, b.event.id)));
     releases
 }
 
@@ -452,7 +461,6 @@ fn downloads_table(rows: &[Download<'_>], checked: bool) -> String {
                 "name": row.name,
                 "sha256": sha256,
                 "size": row.size,
-                "mime": row.mime(),
                 "urls": row.urls,
             });
             get.push_str(&format!(
@@ -488,17 +496,23 @@ fn downloads_table(rows: &[Download<'_>], checked: bool) -> String {
             escape(row.mime()),
         ));
     }
-    out.push_str("</tbody></table></div><p class=\"muted small\">");
-    out.push_str(if checked {
-        "Download fetches a file from its gateways in order and checks its SHA-256 against the \
-         maintainer's signed event before saving it. A gateway link is the same file with no check: \
-         compare its SHA-256 yourself. "
-    } else {
-        "Each file is pinned by the SHA-256 in the maintainer's signed event: compare a download \
-         against it. "
-    });
-    out.push_str("This relay holds no files and fetches none.</p>");
+    out.push_str("</tbody></table></div>");
     out
+}
+
+/// What the Releases tab says once, under its releases, about getting
+/// their files.
+pub fn downloads_note(downloads: &Downloads<'_>) -> &'static str {
+    if downloads.checked {
+        "<p class=\"muted small\" data-downloads-note>Download fetches a file from its gateways in \
+         order and checks its SHA-256 against the maintainer's signed event before saving it. A \
+         gateway link is the same file with no check: compare its SHA-256 yourself. This relay holds \
+         no files and fetches none.</p>"
+    } else {
+        "<p class=\"muted small\" data-downloads-note>Each file is pinned by the SHA-256 in the \
+         maintainer's signed event: compare a download against it. This relay holds no files and \
+         fetches none.</p>"
+    }
 }
 
 /// The Releases tab of the repo at `repo_path` (`/repo/<npub>/<d>`).

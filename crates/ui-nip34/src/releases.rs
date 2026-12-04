@@ -17,7 +17,8 @@ use crate::markup::{Tab, repo_header};
 use crate::release::{self, Downloads, Files, releases_path};
 use crate::repo::RepoAddress;
 use crate::{
-    PREFIX, Pages, SCRIPT, escape, html_with, lineage, names, not_found, repo_path, repo_preview, resolve_repo,
+    PREFIX, Pages, SCRIPT, escape, html_with, lineage, names, not_found, repo_path, repo_preview,
+    resolve_repo,
 };
 
 pub(crate) async fn page(
@@ -64,6 +65,9 @@ pub(crate) async fn page(
     };
     for release in &releases {
         body.push_str(&release.render_in_repo(&files, &base, &downloads));
+    }
+    if !releases.is_empty() {
+        body.push_str(release::downloads_note(&downloads));
     }
     let preview = repo_preview(
         &pages.apps,

@@ -17,6 +17,7 @@ git-objects.workspace = true
 js-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 ui-markdown.workspace = true
 wasm-bindgen.workspace = true

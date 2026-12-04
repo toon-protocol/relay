@@ -126,9 +126,7 @@ async fn the_releases_tab_lists_the_maintainers_releases_newest_first() {
     let (status, page) = get(relay, &format!("{base}/releases")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        page.contains(&format!(
-            "href=\"{base}/releases\" aria-current=\"page\""
-        )),
+        page.contains(&format!("href=\"{base}/releases\" aria-current=\"page\"")),
         "the Releases tab is current: {page}"
     );
     assert!(
@@ -141,7 +139,10 @@ async fn the_releases_tab_lists_the_maintainers_releases_newest_first() {
 
     // Every page of the repo offers the tab.
     let (_, home) = get(relay, &base).await;
-    assert!(home.contains(&format!("href=\"{base}/releases\"")), "{home}");
+    assert!(
+        home.contains(&format!("href=\"{base}/releases\"")),
+        "{home}"
+    );
 }
 
 /// A file (kind 3063) as the NIP lays it out: on Arweave as `tx`, fetched
@@ -453,11 +454,7 @@ async fn a_release_without_built_assets_only_links_to_its_gateways() {
         ),
     )
     .await;
-    let (status, page) = get(
-        relay,
-        &format!("/repo/{}/proj/releases", npub(&maintainer)),
-    )
-    .await;
+    let (status, page) = get(relay, &format!("/repo/{}/proj/releases", npub(&maintainer))).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!page.contains("data-download="), "{page}");
     assert!(!page.contains("<script"), "{page}");
@@ -538,7 +535,11 @@ async fn the_latest_release_card_still_shows_a_release_reached_through_an_app() 
             32_267,
             now - 400,
             "",
-            &[&["d", "dev.proj.app"], &["name", "Proj App"], &["a", &address]],
+            &[
+                &["d", "dev.proj.app"],
+                &["name", "Proj App"],
+                &["a", &address],
+            ],
         ),
     )
     .await;
@@ -571,7 +572,15 @@ async fn the_latest_release_card_still_shows_a_release_reached_through_an_app() 
     // A release linked straight to the repo joins it; the app's stays.
     store(
         relay,
-        &release(&maintainer, &address, "v2.1.0", &"a".repeat(40), now - 200, "", &[]),
+        &release(
+            &maintainer,
+            &address,
+            "v2.1.0",
+            &"a".repeat(40),
+            now - 200,
+            "",
+            &[],
+        ),
     )
     .await;
     let (_, page) = get(relay, &social).await;
