@@ -588,3 +588,23 @@ async fn the_latest_release_card_still_shows_a_release_reached_through_an_app() 
     assert!(card.contains("#release-v2.1.0\">v2.1.0</a>"), "{card}");
     assert!(card.contains(&app_row), "{card}");
 }
+
+#[tokio::test]
+async fn a_repo_with_no_release_says_so_and_an_unknown_repo_has_no_tab() {
+    let running = running().await;
+    let relay = &running.relay;
+    let (maintainer, stranger) = (Keys::generate(), Keys::generate());
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    // Only a stranger "released" it.
+    store(
+        relay,
+        &release(&stranger, &address, "v1", &"a".repeat(40), 20, "", &[]),
+    )
+    .await;
+    let (status, page) = get(relay, &format!("/repo/{}/proj/releases", npub(&maintainer))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("No releases yet"), "{page}");
+    assert!(!page.contains("data-release="), "{page}");
+    let (status, _) = get(relay, &format!("/repo/{}/nope/releases", npub(&maintainer))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
