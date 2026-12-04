@@ -607,6 +607,8 @@ async fn home(
                         &[],
                         0,
                         &git::candidates(announcement, state, &defaults),
+                        // The home page is the default branch's, never a tag's.
+                        None,
                     ));
                     csp = true;
                 }

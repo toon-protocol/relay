@@ -608,3 +608,163 @@ async fn a_repo_with_no_release_says_so_and_an_unknown_repo_has_no_tab() {
     let (status, _) = get(relay, &format!("/repo/{}/nope/releases", npub(&maintainer))).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// A relay with built UI assets, so a git page carries its layout.
+async fn running_with_assets() -> (common::Running, tempfile::TempDir) {
+    let assets = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(
+        assets.path().join("manifest.json"),
+        r#"{"ui-nip34-web.js":"boot.abc.js"}"#,
+    )
+    .expect("manifest");
+    std::fs::write(assets.path().join("boot.abc.js"), "//").expect("js");
+    let dir = assets.path().to_string_lossy().into_owned();
+    let running = running_with(move |name| (name == "TOON_UI_ASSETS_DIR").then(|| dir.clone()));
+    (running.await, assets)
+}
+
+/// The layout a git page hands the browser.
+async fn layout(relay: &relay::Relay, path: &str) -> serde_json::Value {
+    let (status, page) = get(relay, path).await;
+    assert_eq!(status, StatusCode::OK, "{path}");
+    serde_json::from_str(&attribute(&page, "data-git")).expect("json")
+}
+
+#[tokio::test]
+async fn a_tags_tree_and_commit_pages_carry_the_link_to_its_release() {
+    let (running, _assets) = running_with_assets().await;
+    let relay = &running.relay;
+    let maintainer = Keys::generate();
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    let (tagged, tip) = ("1a".repeat(20), "2b".repeat(20));
+    store(
+        relay,
+        &event(
+            &maintainer,
+            30_618,
+            20,
+            "",
+            &[
+                &["d", "proj"],
+                &["refs/heads/main", &tip],
+                &["refs/tags/v1.0.0", &tagged],
+            ],
+        ),
+    )
+    .await;
+    store(
+        relay,
+        &release(&maintainer, &address, "v1.0.0", &tagged, 100, "First.", &[]),
+    )
+    .await;
+
+    let base = format!("/repo/{}/proj", npub(&maintainer));
+    let expected = serde_json::json!({
+        "name": "v1.0.0",
+        "release": format!("{base}/releases#release-v1.0.0"),
+    });
+    for page in [
+        format!("{base}/tree/v1.0.0"),
+        format!("{base}/blob/v1.0.0/src/main.rs"),
+        format!("{base}/commits/v1.0.0"),
+        format!("{base}/commit/{tagged}"),
+    ] {
+        assert_eq!(layout(relay, &page).await["tag"], expected, "{page}");
+    }
+}
+
+#[tokio::test]
+async fn a_tag_with_no_release_says_so_and_a_branchs_page_names_no_tag() {
+    let (running, _assets) = running_with_assets().await;
+    let relay = &running.relay;
+    let (maintainer, stranger) = (Keys::generate(), Keys::generate());
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    let (tagged, tip) = ("1a".repeat(20), "2b".repeat(20));
+    store(
+        relay,
+        &event(
+            &maintainer,
+            30_618,
+            20,
+            "",
+            &[
+                &["d", "proj"],
+                &["refs/heads/main", &tip],
+                &["refs/tags/v0.9.0", &tagged],
+            ],
+        ),
+    )
+    .await;
+    // Only the maintainer's release is the tag's.
+    store(
+        relay,
+        &release(&stranger, &address, "v0.9.0", &tagged, 100, "Forged.", &[]),
+    )
+    .await;
+
+    let base = format!("/repo/{}/proj", npub(&maintainer));
+    let unreleased = serde_json::json!({ "name": "v0.9.0", "release": null });
+    for page in [
+        format!("{base}/tree/v0.9.0"),
+        format!("{base}/commit/{tagged}"),
+    ] {
+        assert_eq!(layout(relay, &page).await["tag"], unreleased, "{page}");
+    }
+    for page in [
+        format!("{base}/tree/main"),
+        format!("{base}/commits"),
+        format!("{base}/commit/{tip}"),
+    ] {
+        let layout = layout(relay, &page).await;
+        assert!(layout.get("tag").is_none(), "{page}: {layout}");
+    }
+}
+
+#[tokio::test]
+async fn a_commit_page_names_the_tag_that_points_at_it_and_prefers_a_released_one() {
+    let (running, _assets) = running_with_assets().await;
+    let relay = &running.relay;
+    let maintainer = Keys::generate();
+    let address = announce(relay, &maintainer, "proj", 10).await;
+    let (commit, tag_object, other) = ("1a".repeat(20), "3c".repeat(20), "4d".repeat(20));
+    store(
+        relay,
+        &event(
+            &maintainer,
+            30_618,
+            20,
+            "",
+            &[
+                &["d", "proj"],
+                &["refs/heads/main", &commit],
+                // Two tags on one commit: a plain one, and an annotated one
+                // whose own id is a tag object and whose `^{}` is the commit.
+                &["refs/tags/nightly", &commit],
+                &["refs/tags/v2.0.0", &tag_object],
+                &["refs/tags/v2.0.0^{}", &commit],
+                &["refs/tags/elsewhere", &other],
+            ],
+        ),
+    )
+    .await;
+    let base = format!("/repo/{}/proj", npub(&maintainer));
+    let page = format!("{base}/commit/{commit}");
+    assert_eq!(
+        layout(relay, &page).await["tag"],
+        serde_json::json!({ "name": "nightly", "release": null }),
+        "with no release, the first tag by name"
+    );
+
+    store(
+        relay,
+        &release(&maintainer, &address, "v2.0.0", &commit, 100, "Two.", &[]),
+    )
+    .await;
+    assert_eq!(
+        layout(relay, &page).await["tag"],
+        serde_json::json!({
+            "name": "v2.0.0",
+            "release": format!("{base}/releases#release-v2.0.0"),
+        })
+    );
+}

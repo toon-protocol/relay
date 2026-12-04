@@ -5,6 +5,10 @@
 //! candidate URLs the visitor's browser tries; `ui-nip34-web` fetches,
 //! verifies and renders. The layout is JSON in a `data-` attribute, so the
 //! page carries no inline script.
+//!
+//! A page of a git tag also carries where that tag's release is, or that it
+//! has none (#386). The relay cannot know whether the objects are still on
+//! Blossom, so the browser shows the release only when it could not get one.
 
 use std::collections::BTreeMap;
 
@@ -21,6 +25,8 @@ use relay_ui::Assets;
 use relay_ui::reading::{d_tag, first_tag_values, newest};
 
 use crate::markup::{Tab, ref_menu, repo_header};
+use crate::release::{self, Release};
+use crate::repo::RepoAddress;
 use crate::{
     ANNOUNCEMENT, HIGHLIGHT_SCRIPT, PREFIX, Pages, SCRIPT, STATE, UNAVAILABLE, authorized_authors,
     escape, head_branch, honoured_state, html_with, names, not_found, percent_encode, refs,
@@ -207,6 +213,79 @@ pub(crate) fn resolve<'a>(
     })
 }
 
+/// The git tags a page shows, by name. A page reached by a tag's name shows
+/// that tag; a branch of the same name wins, as it does in [`resolve`]. A
+/// page reached by a commit id (every commit page is) shows each tag that
+/// points at that commit, through the tag's peeled `^{}` entry when the
+/// state has one. A branch's page shows none. A pure function.
+pub(crate) fn tags_shown<'a>(state: &'a Event, ref_name: &str, commit: &str) -> Vec<&'a str> {
+    let held = refs(state);
+    let tags = || {
+        held.iter()
+            .filter_map(|(name, id)| Some((name.strip_prefix("refs/tags/")?, *id)))
+    };
+    if held
+        .iter()
+        .any(|(name, _)| name.strip_prefix("refs/heads/") == Some(ref_name))
+    {
+        return Vec::new();
+    }
+    if let Some((name, _)) = tags().find(|(name, _)| *name == ref_name) {
+        return vec![name];
+    }
+    if ref_name != commit {
+        return Vec::new();
+    }
+    let peeled = |tag: &str| {
+        let wanted = format!("refs/tags/{tag}^{{}}");
+        state
+            .tags
+            .iter()
+            .find_map(|entry| match entry.as_slice() {
+                [name, id, ..] if *name == wanted => Some(id.as_str()),
+                [marker, name, id, ..] if marker == "r" && *name == wanted => Some(id.as_str()),
+                _ => None,
+            })
+    };
+    let mut names: Vec<&str> = tags()
+        .filter(|(name, id)| peeled(name).unwrap_or(id) == commit)
+        .map(|(name, _)| name)
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// The git tag a page shows and where its release is.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ShownTag {
+    name: String,
+    /// The release's place on the Releases tab; `None` when the tag has no
+    /// release.
+    release: Option<String>,
+}
+
+impl ShownTag {
+    /// Of the `tags` a page shows, the one with the newest release (`releases`
+    /// is newest first), else the first; `None` when the page shows no tag. A
+    /// release is its tag's when its `version` is the tag's name
+    /// (`docs/nips/nip-releases.md`). A pure function.
+    fn among(tags: &[&str], releases: &[Release], base: &str) -> Option<Self> {
+        let released = releases
+            .iter()
+            .find(|release| tags.contains(&release.version()));
+        match released {
+            Some(release) => Some(Self {
+                name: release.version().to_owned(),
+                release: Some(release.path(base)),
+            }),
+            None => tags.first().map(|name| Self {
+                name: (*name).to_owned(),
+                release: None,
+            }),
+        }
+    }
+}
+
 pub(crate) async fn tree(
     State(pages): State<Pages>,
     Path((owner, d, rest)): Path<(String, String, String)>,
@@ -367,6 +446,15 @@ async fn page(
     }
 
     let base = repo_path(&owner, d);
+    // Only a tag's page asks for the releases.
+    let tags = tags_shown(state, &ref_name, &commit);
+    let releases = match RepoAddress::new(owner, d) {
+        Some(address) if !tags.is_empty() => {
+            relay_ui::stored!(release::of_repo(&store, &address).await)
+        }
+        _ => Vec::new(),
+    };
+    let tag = ShownTag::among(&tags, &releases, &base);
     let names = relay_ui::stored!(names(&store, &crate::lineage::named_keys(announcement)).await);
     let tab = match kind {
         PageKind::Tree | PageKind::Blob => Tab::Code,
@@ -396,6 +484,7 @@ async fn page(
         path,
         page_no,
         &candidates(announcement, state, &defaults),
+        tag.as_ref(),
     ));
     let title = match kind {
         PageKind::Commit => format!("{} · commit {}", repo_name(announcement), &commit[..7]),
@@ -495,11 +584,12 @@ pub(crate) fn mount(
     path: &[String],
     page_no: usize,
     objects: &BTreeMap<String, Vec<String>>,
+    tag: Option<&ShownTag>,
 ) -> String {
     let Some(script) = assets.and_then(|assets| assets.url(PREFIX, SCRIPT)) else {
         return format!("<div class=\"box\"><div class=\"empty\">{UNAVAILABLE}</div></div>");
     };
-    let layout = json!({
+    let mut layout = json!({
         "kind": kind.name(),
         "base": base,
         "ref": ref_name,
@@ -508,6 +598,9 @@ pub(crate) fn mount(
         "page": page_no,
         "objects": objects,
     });
+    if let Some(tag) = tag {
+        layout["tag"] = json!({ "name": tag.name, "release": tag.release });
+    }
     let mut out = format!(
         "<div id=\"git\" data-git=\"{}\"><div class=\"box\"><div class=\"empty\">Loading&hellip;</div></div></div>\
          <noscript><p class=\"muted\">This page needs JavaScript to fetch the repository's files.</p></noscript>\
